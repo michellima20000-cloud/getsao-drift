@@ -651,6 +651,37 @@ export async function saveDocToCloud(
 }
 
 /**
+ * Substitui integralmente um documento no Firestore (sem merge),
+ * ideal para mapas como pricing quando chaves de minutos são editadas ou removidas.
+ */
+export async function replaceDocInCloud(
+  collectionName: string,
+  docId: string,
+  data: any
+): Promise<boolean> {
+  if (!docId) return false;
+  const cleanData = optimizePayloadForFirestore(collectionName, data);
+  const payloadToSave = {
+    ...cleanData,
+    updatedAt: cleanData?.updatedAt || Date.now(),
+  };
+  const key = `${collectionName}/${docId}`;
+  try {
+    const docRef = doc(db, collectionName, docId);
+    await setDoc(docRef, payloadToSave);
+    lastCommittedHashes.set(key, JSON.stringify(cleanData));
+    return true;
+  } catch (err: any) {
+    const msg = String(err?.message || err || '');
+    if (err?.code === 'resource-exhausted' || msg.includes('resource-exhausted')) {
+      markFirestoreQuotaExceeded();
+    }
+    handleFirestoreError(err, OperationType.WRITE, key);
+    return false;
+  }
+}
+
+/**
  * Remove documento diretamente do Cloud Firestore garantindo reflexo instantâneo em todos os dispositivos.
  */
 export async function deleteDocFromCloud(

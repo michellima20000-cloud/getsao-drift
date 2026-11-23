@@ -310,9 +310,10 @@ app.post('/api/cloud/tenants/:tenantId/sync', (req, res) => {
 
   const current = loadTenantData(tenantId);
 
+  const safeTenant = normalizeTenantId(tenantId);
+
   // Atualiza frota autoritativa enviada pelo cliente (preserva frota se vier array vazio)
   if (Array.isArray(vehicles) && vehicles.length > 0) {
-    const safeTenant = normalizeTenantId(tenantId);
     const vMap = new Map();
     (current.vehicles || []).forEach((v: any) => {
       if (v && v.id) vMap.set(v.id, v);
@@ -334,41 +335,60 @@ app.post('/api/cloud/tenants/:tenantId/sync', (req, res) => {
     current.vehicles = Array.from(vMap.values());
   }
 
-  // Atualiza corridas autoritativas (enxuga imagens pesadas desnecessárias)
-  if (Array.isArray(rentals)) {
-    current.rentals = rentals
-      .filter((r: any) => r && r.id)
-      .map((r: any) => {
-        const item = { ...r, tenantId };
+  // Mescla corridas de forma não-destrutiva (respeitando deletedRentalIds)
+  if (Array.isArray(rentals) && rentals.length > 0) {
+    const deletedSet = new Set<string>(Array.isArray(current.deletedRentalIds) ? current.deletedRentalIds : []);
+    const rMap = new Map<string, any>();
+    (current.rentals || []).forEach((r: any) => {
+      if (r && r.id && !deletedSet.has(r.id)) {
+        rMap.set(r.id, r);
+      }
+    });
+    rentals
+      .filter((r: any) => r && r.id && !deletedSet.has(r.id) && !r.isDeleted)
+      .forEach((r: any) => {
+        const existing = rMap.get(r.id);
+        const item = { ...existing, ...r, tenantId: safeTenant };
+        const rAmt = Number(r.amount) || 0;
+        const eAmt = Number(existing?.amount) || 0;
+        item.amount = rAmt > 0 ? rAmt : eAmt;
         if (item.vehicleImageUrl && (item.vehicleImageUrl.startsWith('data:') || item.vehicleImageUrl.length > 300)) {
           delete item.vehicleImageUrl;
         }
-        return item;
-      })
-      .sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+        rMap.set(r.id, item);
+      });
+    current.rentals = Array.from(rMap.values()).sort(
+      (a: any, b: any) => (b.createdAt || b.startTime || 0) - (a.createdAt || a.startTime || 0)
+    );
   }
 
-  // Atualiza fila de espera
-  if (Array.isArray(queue)) {
-    current.queue = queue
+  // Mescla fila de espera de forma não-destrutiva
+  if (Array.isArray(queue) && queue.length > 0) {
+    const qMap = new Map<string, any>();
+    (current.queue || []).forEach((q: any) => {
+      if (q && q.id) qMap.set(q.id, q);
+    });
+    queue
       .filter((q: any) => q && q.id)
-      .map((q: any) => ({ ...q, tenantId }))
-      .sort((a: any, b: any) => (a.addedAt || 0) - (b.addedAt || 0));
+      .forEach((q: any) => {
+        qMap.set(q.id, { ...qMap.get(q.id), ...q, tenantId: safeTenant });
+      });
+    current.queue = Array.from(qMap.values()).sort((a: any, b: any) => (a.addedAt || 0) - (b.addedAt || 0));
   }
 
-  // Atualiza usuários / operadores da equipe com autoridade (preserva admins cadastrados)
-  if (Array.isArray(users)) {
-    const existingAdmins = (current.users || []).filter((u: any) => u && u.role === 'admin');
+  // Mescla usuários / operadores da equipe de forma não-destrutiva
+  if (Array.isArray(users) && users.length > 0) {
     const uMap = new Map();
-    existingAdmins.forEach((adm: any) => {
-      if (adm.email) uMap.set(adm.email.toLowerCase().trim(), adm);
+    (current.users || []).forEach((u: any) => {
+      if (u && u.email) uMap.set(u.email.toLowerCase().trim(), u);
     });
 
     const usersIdx = loadUsersIndex();
     users.forEach((u: any) => {
       if (u && u.email) {
         const cleanEmail = u.email.toLowerCase().trim();
-        const userObj = { ...u, tenantId };
+        const existing = uMap.get(cleanEmail);
+        const userObj = { ...existing, ...u, tenantId: safeTenant };
         uMap.set(cleanEmail, userObj);
         usersIdx[cleanEmail] = userObj;
         if (u.id) usersIdx[u.id] = userObj;
@@ -378,9 +398,12 @@ app.post('/api/cloud/tenants/:tenantId/sync', (req, res) => {
     saveUsersIndex(usersIdx);
   }
 
-  if (pricing) current.pricing = { ...current.pricing, ...pricing };
-  if (name) current.name = name;
-  if (city) current.city = city;
+  // Só inicializa pricing/name/city via /sync se ainda não estiverem definidos no servidor
+  if (pricing && (!current.pricing || Object.keys(current.pricing).length === 0)) {
+    current.pricing = pricing;
+  }
+  if (name && !current.name) current.name = name;
+  if (city && !current.city) current.city = city;
   current.updatedAt = Date.now();
 
   saveTenantData(tenantId, current);
@@ -493,9 +516,21 @@ app.post('/api/cloud/tenants/:tenantId/queue', (req, res) => {
 // Operações de Configuração / Tabela de Preços na Nuvem
 app.post('/api/cloud/tenants/:tenantId/pricing', (req, res) => {
   const { tenantId } = req.params;
-  const { pricing } = req.body;
+  const { pricing, replace } = req.body || {};
   const current = loadTenantData(tenantId);
-  current.pricing = { ...current.pricing, ...pricing };
+  const normalizedPricing: Record<number, number> = {};
+  if (pricing && typeof pricing === 'object') {
+    for (const [k, v] of Object.entries(pricing)) {
+      const mins = Math.round(Number(k));
+      const val = Number(v);
+      if (Number.isFinite(mins) && mins > 0 && Number.isFinite(val) && val > 0) {
+        normalizedPricing[mins] = val;
+      }
+    }
+  }
+  if (Object.keys(normalizedPricing).length > 0) {
+    current.pricing = replace ? normalizedPricing : { ...current.pricing, ...normalizedPricing };
+  }
   current.updatedAt = Date.now();
   saveTenantData(tenantId, current);
   broadcastTenantUpdate(tenantId, { type: 'state_updated', tenantId, data: current });

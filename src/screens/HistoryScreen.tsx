@@ -287,6 +287,14 @@ export const HistoryScreen: React.FC = () => {
     return 'Faturamento Geral Acumulado';
   };
 
+  const durationOptions = useMemo(() => {
+    const keys = Object.keys(currentTenant?.pricing || { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 })
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+    return keys.length > 0 ? keys : [5, 10, 15, 20, 30];
+  }, [currentTenant?.pricing]);
+
   // Abrir Modal de Corrida Retroativa
   const handleOpenPastRentalModal = () => {
     const targetDate = activeDateTarget || todayStr;
@@ -295,8 +303,9 @@ export const HistoryScreen: React.FC = () => {
     if (!pastVehicleId && vehicles.length > 0) {
       setPastVehicleId(vehicles[0].id);
     }
-    setPastDuration(10);
-    const price = (currentTenant?.pricing && currentTenant.pricing[10]) || 25;
+    const defaultMin = durationOptions.includes(10) ? 10 : (durationOptions[0] || 10);
+    setPastDuration(defaultMin);
+    const price = (currentTenant?.pricing && currentTenant.pricing[defaultMin]) || (defaultMin * 2.5);
     setPastAmount(price.toFixed(2));
     setPastMethod('PIX');
     setPastStatus('PAGO');
@@ -971,8 +980,8 @@ export const HistoryScreen: React.FC = () => {
                   <label className="text-[11px] font-bold uppercase text-slate-300 block mb-1">
                     Tempo de Pista
                   </label>
-                  <div className="grid grid-cols-4 gap-1">
-                    {[5, 10, 15, 20].map((min) => (
+                  <div className="grid grid-cols-5 gap-1">
+                    {durationOptions.map((min) => (
                       <button
                         key={min}
                         type="button"

@@ -17,14 +17,22 @@ import {
 } from 'lucide-react';
 
 export const QueueScreen: React.FC = () => {
-  const { queue, addToQueue, removeFromQueue, clearQueue, callQueueItemToTrack, vehicles } = useDriftPark();
+  const { queue, addToQueue, removeFromQueue, clearQueue, callQueueItemToTrack, vehicles, currentTenant } = useDriftPark();
+
+  const durationOptions = React.useMemo(() => {
+    const keys = Object.keys(currentTenant?.pricing || { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 })
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+    return keys.length > 0 ? keys : [5, 10, 15, 20, 30];
+  }, [currentTenant?.pricing]);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showClearQueueConfirm, setShowClearQueueConfirm] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [categoryDesired, setCategoryDesired] = useState<VehicleCategory>('DRIFT');
-  const [durationMinutes, setDurationMinutes] = useState(10);
+  const [durationMinutes, setDurationMinutes] = useState(() => (durationOptions.includes(10) ? 10 : durationOptions[0] || 10));
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -258,8 +266,8 @@ export const QueueScreen: React.FC = () => {
                 <label className="text-[11px] uppercase font-bold text-slate-400 block mb-1">
                   Tempo Previsto (Minutos)
                 </label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[5, 10, 15, 20].map((m) => (
+                <div className="grid grid-cols-5 gap-1.5">
+                  {durationOptions.map((m) => (
                     <button
                       key={m}
                       type="button"
@@ -270,7 +278,7 @@ export const QueueScreen: React.FC = () => {
                           : 'bg-[#141E38] border-slate-700 text-slate-400'
                       }`}
                     >
-                      {m} min
+                      {m}m
                     </button>
                   ))}
                 </div>

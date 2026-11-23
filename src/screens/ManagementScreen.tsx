@@ -40,6 +40,7 @@ export const ManagementScreen: React.FC = () => {
     deleteOperator,
     exportDailyReport,
     updatePriceTier,
+    removePriceTier,
     quickLoginAs,
   } = useDriftPark();
 
@@ -83,7 +84,17 @@ export const ManagementScreen: React.FC = () => {
 
   // Pricing Form
   const [selectedDuration, setSelectedDuration] = useState<number>(10);
+  const [editedMinutesValue, setEditedMinutesValue] = useState<string>('10');
   const [newPriceValue, setNewPriceValue] = useState<string>('25');
+  const [isAddingTier, setIsAddingTier] = useState<boolean>(false);
+
+  const pricingTiers = React.useMemo(() => {
+    const rawMap = currentTenant?.pricing || { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 };
+    return Object.entries(rawMap)
+      .map(([m, p]) => ({ minutes: Number(m), price: Number(p) }))
+      .filter((item) => Number.isFinite(item.minutes) && item.minutes > 0 && Number.isFinite(item.price) && item.price > 0)
+      .sort((a, b) => a.minutes - b.minutes);
+  }, [currentTenant?.pricing]);
 
   // Delete Operator Modal
   const [operatorToDelete, setOperatorToDelete] = useState<{ id: string; name: string } | null>(null);
@@ -427,11 +438,21 @@ export const ManagementScreen: React.FC = () => {
     }
   };
 
+  const handleOpenPricingModal = () => {
+    const defaultTier = pricingTiers.find((t) => t.minutes === 10) || pricingTiers[0] || { minutes: 10, price: 25 };
+    setIsAddingTier(false);
+    setSelectedDuration(defaultTier.minutes);
+    setEditedMinutesValue(String(defaultTier.minutes));
+    setNewPriceValue(String(defaultTier.price));
+    setIsPricingModalOpen(true);
+  };
+
   const handleUpdatePrice = (e: React.FormEvent) => {
     e.preventDefault();
+    const mins = Math.round(Number(editedMinutesValue));
     const val = parseFloat(newPriceValue);
-    if (isNaN(val) || val <= 0) return;
-    updatePriceTier(selectedDuration, val);
+    if (!Number.isFinite(mins) || mins <= 0 || isNaN(val) || val <= 0) return;
+    updatePriceTier(mins, val, isAddingTier ? undefined : selectedDuration);
     setIsPricingModalOpen(false);
   };
 
@@ -501,7 +522,7 @@ export const ManagementScreen: React.FC = () => {
           {/* [Configurar Preços] */}
           <button
             type="button"
-            onClick={() => isAdmin && setIsPricingModalOpen(true)}
+            onClick={() => isAdmin && handleOpenPricingModal()}
             disabled={!isAdmin}
             className={`p-3 rounded-xl border flex flex-col items-center justify-center text-center transition-all ${
               isAdmin
@@ -1358,45 +1379,113 @@ export const ManagementScreen: React.FC = () => {
 
             <form onSubmit={handleUpdatePrice} className="space-y-3.5">
               <div>
-                <label className="text-[11px] uppercase font-bold text-slate-400 block mb-1">
-                  Selecione a Duração
-                </label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[5, 10, 15, 20, 30].map((min) => (
-                    <button
-                      key={min}
-                      type="button"
-                      onClick={() => {
-                        setSelectedDuration(min);
-                        setNewPriceValue(String((currentTenant?.pricing && currentTenant.pricing[min]) || min * 2.5));
-                      }}
-                      className={`py-2 rounded-xl border text-xs font-bold ${
-                        selectedDuration === min
-                          ? 'bg-cyan-500 text-slate-950 border-cyan-400'
-                          : 'bg-[#141E38] border-slate-700 text-slate-300'
-                      }`}
-                    >
-                      {min} min
-                    </button>
-                  ))}
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[11px] uppercase font-bold text-slate-400 block">
+                    Selecione a Duração
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingTier(true);
+                      setEditedMinutesValue('');
+                      setNewPriceValue('');
+                    }}
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border transition-all ${
+                      isAddingTier
+                        ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                        : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40 hover:bg-cyan-500/25'
+                    }`}
+                  >
+                    + Novo Tempo
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1.5">
+                  {pricingTiers.map((tier) => {
+                    const isSelected = !isAddingTier && selectedDuration === tier.minutes;
+                    return (
+                      <button
+                        key={tier.minutes}
+                        type="button"
+                        onClick={() => {
+                          setIsAddingTier(false);
+                          setSelectedDuration(tier.minutes);
+                          setEditedMinutesValue(String(tier.minutes));
+                          setNewPriceValue(String(tier.price));
+                        }}
+                        className={`py-2 px-1 rounded-xl border flex flex-col items-center justify-center transition-all ${
+                          isSelected
+                            ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-[0_0_10px_rgba(0,180,216,0.3)]'
+                            : 'bg-[#141E38] border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        <span className="text-xs font-extrabold">{tier.minutes}m</span>
+                        <span className={`text-[10px] ${isSelected ? 'text-slate-900 font-bold' : 'text-slate-400'}`}>
+                          R$ {tier.price}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              <div>
-                <label className="text-[11px] uppercase font-bold text-slate-400 block mb-1">
-                  Valor para {selectedDuration} minutos (R$)
-                </label>
-                <input
-                  type="number"
-                  step="0.5"
-                  required
-                  value={newPriceValue}
-                  onChange={(e) => setNewPriceValue(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-[#141E38] border border-slate-700 text-sm text-cyan-300 font-extrabold focus:outline-none focus:border-cyan-400"
-                />
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[11px] uppercase font-bold text-slate-400 block mb-1">
+                    Minutos
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    placeholder="Ex: 10"
+                    value={editedMinutesValue}
+                    onChange={(e) => setEditedMinutesValue(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#141E38] border border-slate-700 text-sm text-white font-extrabold focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] uppercase font-bold text-slate-400 block mb-1">
+                    Valor (R$)
+                  </label>
+                  <input
+                    type="number"
+                    min="0.5"
+                    step="0.5"
+                    required
+                    placeholder="Ex: 25"
+                    value={newPriceValue}
+                    onChange={(e) => setNewPriceValue(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#141E38] border border-slate-700 text-sm text-cyan-300 font-extrabold focus:outline-none focus:border-cyan-400"
+                  />
+                </div>
               </div>
 
-              <div className="pt-2 flex items-center gap-2">
+              {!isAddingTier && pricingTiers.length > 1 && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      removePriceTier(selectedDuration);
+                      const remaining = pricingTiers.filter((t) => t.minutes !== selectedDuration);
+                      const next = remaining[0];
+                      if (next) {
+                        setSelectedDuration(next.minutes);
+                        setEditedMinutesValue(String(next.minutes));
+                        setNewPriceValue(String(next.price));
+                      }
+                    }}
+                    className="text-[11px] text-rose-400 hover:text-rose-300 font-semibold flex items-center gap-1"
+                  >
+                    <Trash2 size={12} />
+                    <span>Remover {selectedDuration}m</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="pt-1 flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setIsPricingModalOpen(false)}
@@ -1408,7 +1497,7 @@ export const ManagementScreen: React.FC = () => {
                   type="submit"
                   className="flex-1 py-2.5 rounded-xl bg-cyan-400 text-slate-950 text-xs font-bold shadow-[0_0_10px_rgba(0,180,216,0.3)]"
                 >
-                  Salvar Preço
+                  {isAddingTier ? 'Adicionar Tempo' : 'Salvar Preço'}
                 </button>
               </div>
             </form>

@@ -50,6 +50,7 @@ import {
   markFirestoreUnavailable,
   markFirestoreAvailable,
   saveDocToCloud,
+  replaceDocInCloud,
   deleteDocToCloud,
   sanitizeForFirestore,
   rtdb,
@@ -171,7 +172,8 @@ interface DriftParkContextType {
 
   // Settings & Reports
   exportDailyReport: () => void;
-  updatePriceTier: (durationMinutes: number, price: number) => void;
+  updatePriceTier: (durationMinutes: number, price: number, previousDurationMinutes?: number) => void;
+  removePriceTier: (durationMinutes: number) => void;
   playSound: (type: 'start' | 'finish' | 'click' | 'alert' | 'countdown_beep' | 'countdown_go') => void;
 }
 
@@ -312,6 +314,30 @@ const playTone = (type: 'start' | 'finish' | 'click' | 'alert' | 'countdown_beep
     // Audio context may be restricted before user gesture
   }
 };
+
+const ADM_TENANT_ALIASES = [
+  'tenant_adm_cledison_outlook_com',
+  'tenant_admcledison_gmail_com',
+  'tenant_adm_cledison_gmail_com',
+  'x9LtAZ0RAMTyOPmZelhVoyTDAVx2',
+  'usr_admcledison',
+];
+
+const DEFAULT_PRICING: Record<number, number> = { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 };
+
+function normalizePricingMap(raw: any): Record<number, number> {
+  const result: Record<number, number> = {};
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) {
+      const mins = Math.round(Number(k));
+      const val = Number(v);
+      if (Number.isFinite(mins) && mins > 0 && Number.isFinite(val) && val > 0) {
+        result[mins] = val;
+      }
+    }
+  }
+  return Object.keys(result).length > 0 ? result : { ...DEFAULT_PRICING };
+}
 
 function isSameTenantId(t1?: string, t2?: string): boolean {
   if (!t1 || !t2) return false;
@@ -648,7 +674,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     id: rawTenant?.id || 'tenant_adm_cledison_outlook_com',
     name: rawTenant?.name || 'DRIFT PARK',
     city: rawTenant?.city || 'Pista Principal',
-    pricing: rawTenant?.pricing || { 5: 15.0, 10: 25.0, 15: 35.0, 20: 45.0, 30: 60.0 },
+    pricing: normalizePricingMap(rawTenant?.pricing),
   };
 
   // Conta desativada a pedido do usuário: nunca utilizar ou aceitar adm.cledson@gmail.com
@@ -912,6 +938,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
   }, [currentUser]);
 
   useEffect(() => {
+    if (!currentUser) return;
     if (Array.isArray(vehiclesState) && vehiclesState.length > 0) {
       const t = setTimeout(() => {
         safeSetItem(STORAGE_KEYS.VEHICLES, JSON.stringify(vehiclesState));
@@ -921,21 +948,26 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       }, 300);
       return () => clearTimeout(t);
     }
-  }, [vehiclesState, activeTenantKey]);
+  }, [vehiclesState, activeTenantKey, currentUser]);
 
   useEffect(() => {
+    if (!currentUser) return;
     const t = setTimeout(() => {
       safeSetItem(STORAGE_KEYS.RENTALS, JSON.stringify(rentalsState));
+      if (activeTenantKey) {
+        safeSetItem(`driftpark_rentals_${activeTenantKey}`, JSON.stringify(rentalsState));
+      }
     }, 300);
     return () => clearTimeout(t);
-  }, [rentalsState]);
+  }, [rentalsState, activeTenantKey, currentUser]);
 
   useEffect(() => {
+    if (!currentUser) return;
     const t = setTimeout(() => {
       safeSetItem(STORAGE_KEYS.QUEUE, JSON.stringify(queueState));
     }, 300);
     return () => clearTimeout(t);
-  }, [queueState]);
+  }, [queueState, currentUser]);
 
   // Alarme sonoro contínuo e repetitivo de fim de corrida
   // Fica tocando periodicamente avisando o administrador ou operador que terminou
@@ -1033,36 +1065,47 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
   }, [queueState, activeTenantKey, currentUser?.email, currentUser?.adminEmail, currentUser?.id]);
 
   // =========================================================================
-  // 1. SINCRONIZAÇÃO DIRETA COM O FIREBASE CLOUD DATABASE (FIRESTORE + REALTIME DB)
-  // Puxa veículos, corridas, fila, equipe e preços diretamente do Firebase Database
+  // 1. SINCRONIZAÇÃO DIRETA COM O FIREBASE CLOUD DATABASE (FIRESTORE + API NUVEM)
+  // Puxa veículos, corridas, fila, equipe e preços diretamente da nuvem
   // =========================================================================
-  const pullFromFirestoreDirectly = async (targetTenantKey?: string) => {
+  const cloudPullCompletedForTenantRef = React.useRef<string | null>(null);
+  const tenantExistsInCloudRef = React.useRef<Set<string>>(new Set());
+
+  const pullFromFirestoreDirectly = async (targetTenantKey?: string, userOverride?: UserProfile | null) => {
     const tenantKey = targetTenantKey || activeTenantKey;
     if (!tenantKey) return;
     setIsSyncing(true);
 
+    const effectiveUser = userOverride !== undefined ? userOverride : currentUser;
+
     try {
-      const cleanUserEmail = (currentUser?.email || '').toLowerCase().trim();
-      const userAdminEmail = (currentUser?.adminEmail || '').toLowerCase().trim();
+      const cleanUserEmail = (effectiveUser?.email || '').toLowerCase().trim();
+      const userAdminEmail = (effectiveUser?.adminEmail || '').toLowerCase().trim();
       const isMichel =
         cleanUserEmail === 'michel.lima20000@gmail.com' ||
         cleanUserEmail === 'michellimasilva979@gmail.com' ||
         cleanUserEmail === 'michelsilvallima123@gmail.com' ||
         tenantKey === 'tenant_drift_01';
-      const isCurrentAdmcledison = isAdmcledisonAccount(cleanUserEmail) || isAdmcledisonAccount(tenantKey);
+      const isCurrentAdmcledison =
+        isAdmcledisonAccount(cleanUserEmail) ||
+        isAdmcledisonAccount(userAdminEmail) ||
+        isAdmcledisonAccount(tenantKey);
 
-      // 1. EXECUTA CONSULTAS DIRECIONADAS AO FIRESTORE COM ISOLAMENTO MULTI-TENANT (RESOLUÇÃO EM < 500ms)
-      const targetAdminEmail =
-        isCurrentAdmcledison || cleanUserEmail === 'adm_cledison@outlook.com'
-          ? 'adm_cledison@outlook.com'
-          : cleanUserEmail;
-
-      const isQuotaOff = getIsFirestoreQuotaExceeded();
-
-      // 1. CARREGA IMEDIATAMENTE DA NUVEM (API REST ULTRA-RÁPIDA DO SERVIDOR EM NUVEM)
+      // 1. CARREGA DA NUVEM (API REST DO SERVIDOR EM NUVEM)
       const cloudApiData = await fetchTenantCloudData(tenantKey).catch(() => null);
+      const apiDeletedIds: string[] = Array.isArray(cloudApiData?.deletedRentalIds)
+        ? cloudApiData.deletedRentalIds
+        : [];
+      const localDeletedSet = getDeletedRentalIds();
+      apiDeletedIds.forEach((id) => {
+        localDeletedSet.add(id);
+        markRentalAsDeleted(id);
+      });
 
       if (cloudApiData) {
+        if (cloudApiData.pricing) {
+          tenantExistsInCloudRef.current.add(tenantKey);
+        }
         if (Array.isArray(cloudApiData.vehicles) && cloudApiData.vehicles.length > 0) {
           setVehiclesState((prev) => {
             const { merged } = mergeVehicles(prev, cloudApiData.vehicles, tenantKey);
@@ -1073,40 +1116,87 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
         if (Array.isArray(cloudApiData.rentals) && cloudApiData.rentals.length > 0) {
           setRentalsState((prev) => {
-            const { merged } = mergeRentals(prev, cloudApiData.rentals, tenantKey);
+            const { merged } = mergeRentals(prev, cloudApiData.rentals, tenantKey, apiDeletedIds);
             safeSetItem(STORAGE_KEYS.RENTALS, JSON.stringify(merged));
+            safeSetItem(`driftpark_rentals_${tenantKey}`, JSON.stringify(merged));
             return merged;
           });
         }
-        if (Array.isArray(cloudApiData.queue)) {
-          setQueueState(cloudApiData.queue);
-          safeSetItem(STORAGE_KEYS.QUEUE, JSON.stringify(cloudApiData.queue));
-        }
       }
 
-      // 2. CONSULTAS AO FIRESTORE: filtro universal por tenantId (sem depender de índices compostos)
-      let snapVeiculos = null;
-      let snapCorridas = null;
-      let snapFila = null;
-      let tenantDoc = null;
-      let snapUsers = null;
+      // 2. CONSULTAS AO FIRESTORE: busca completa (incluindo aliases e adminEmail/adminUid do adm_cledison)
+      const snapVeiculosList: any[] = [];
+      const snapCorridasList: any[] = [];
+      const snapFilaList: any[] = [];
+      const snapUsersList: any[] = [];
+      const tenantDocList: any[] = [];
 
       try {
         const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 10000));
         const withTimeout = (p: Promise<any>) => Promise.race([p, timeoutPromise]).catch(() => null);
 
-        [snapVeiculos, snapCorridas, snapFila, tenantDoc, snapUsers] = await Promise.all([
-          withTimeout(getDocs(query(collection(db, 'veiculos'), where('tenantId', '==', tenantKey)))),
-          withTimeout(getDocs(query(collection(db, 'corridas'), where('tenantId', '==', tenantKey), limit(200)))),
-          withTimeout(getDocs(query(collection(db, 'fila'), where('tenantId', '==', tenantKey)))),
-          withTimeout(getDoc(doc(db, 'tenants', tenantKey))),
-          withTimeout(getDocs(query(collection(db, 'users'), where('tenantId', '==', tenantKey)))),
-        ]);
+        if (isCurrentAdmcledison) {
+          const [
+            vAlias,
+            vAdminEmail,
+            vAdminUid,
+            rAlias,
+            rAdminEmail,
+            rAdminUid,
+            qAlias,
+            qAdminEmail,
+            uAlias,
+            uAdminEmail,
+            uaAlias,
+            uaAdminEmail,
+            tPrimary,
+            tGmail1,
+            tGmail2,
+            tUid,
+          ] = await Promise.all([
+            withTimeout(getDocs(query(collection(db, 'veiculos'), where('tenantId', 'in', ADM_TENANT_ALIASES)))),
+            withTimeout(getDocs(query(collection(db, 'veiculos'), where('adminEmail', '==', 'adm_cledison@outlook.com')))),
+            withTimeout(getDocs(query(collection(db, 'veiculos'), where('adminUid', '==', 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2')))),
+            withTimeout(getDocs(query(collection(db, 'corridas'), where('tenantId', 'in', ADM_TENANT_ALIASES), limit(1000)))),
+            withTimeout(getDocs(query(collection(db, 'corridas'), where('adminEmail', '==', 'adm_cledison@outlook.com'), limit(1000)))),
+            withTimeout(getDocs(query(collection(db, 'corridas'), where('adminUid', '==', 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2'), limit(1000)))),
+            withTimeout(getDocs(query(collection(db, 'fila'), where('tenantId', 'in', ADM_TENANT_ALIASES)))),
+            withTimeout(getDocs(query(collection(db, 'fila'), where('adminEmail', '==', 'adm_cledison@outlook.com')))),
+            withTimeout(getDocs(query(collection(db, 'users'), where('tenantId', 'in', ADM_TENANT_ALIASES)))),
+            withTimeout(getDocs(query(collection(db, 'users'), where('adminEmail', '==', 'adm_cledison@outlook.com')))),
+            withTimeout(getDocs(query(collection(db, 'usuarios'), where('tenantId', 'in', ADM_TENANT_ALIASES)))),
+            withTimeout(getDocs(query(collection(db, 'usuarios'), where('adminEmail', '==', 'adm_cledison@outlook.com')))),
+            withTimeout(getDoc(doc(db, 'tenants', tenantKey))),
+            withTimeout(getDoc(doc(db, 'tenants', 'tenant_admcledison_gmail_com'))),
+            withTimeout(getDoc(doc(db, 'tenants', 'tenant_adm_cledison_gmail_com'))),
+            withTimeout(getDoc(doc(db, 'tenants', 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2'))),
+          ]);
+          [vAlias, vAdminEmail, vAdminUid].forEach((s) => s && snapVeiculosList.push(s));
+          [rAlias, rAdminEmail, rAdminUid].forEach((s) => s && snapCorridasList.push(s));
+          [qAlias, qAdminEmail].forEach((s) => s && snapFilaList.push(s));
+          [uAlias, uAdminEmail, uaAlias, uaAdminEmail].forEach((s) => s && snapUsersList.push(s));
+          [tPrimary, tGmail1, tGmail2, tUid].forEach((d) => d && tenantDocList.push(d));
+        } else {
+          const [snapVeiculos, snapCorridas, snapFila, tenantDoc, snapUsers, snapUsuarios] = await Promise.all([
+            withTimeout(getDocs(query(collection(db, 'veiculos'), where('tenantId', '==', tenantKey)))),
+            withTimeout(getDocs(query(collection(db, 'corridas'), where('tenantId', '==', tenantKey), limit(1000)))),
+            withTimeout(getDocs(query(collection(db, 'fila'), where('tenantId', '==', tenantKey)))),
+            withTimeout(getDoc(doc(db, 'tenants', tenantKey))),
+            withTimeout(getDocs(query(collection(db, 'users'), where('tenantId', '==', tenantKey)))),
+            withTimeout(getDocs(query(collection(db, 'usuarios'), where('tenantId', '==', tenantKey)))),
+          ]);
+          if (snapVeiculos) snapVeiculosList.push(snapVeiculos);
+          if (snapCorridas) snapCorridasList.push(snapCorridas);
+          if (snapFila) snapFilaList.push(snapFila);
+          if (snapUsers) snapUsersList.push(snapUsers);
+          if (snapUsuarios) snapUsersList.push(snapUsuarios);
+          if (tenantDoc) tenantDocList.push(tenantDoc);
+        }
       } catch (err) {
         console.warn('[Firestore] Aviso na consulta inicial de dados:', err);
       }
 
-      // 3. VEÍCULOS / FROTA: Correspondência estrita de tenant e de administrador criador
+      // 3. VEÍCULOS / FROTA
       const foundVehiclesMap = new Map<string, Vehicle>();
       const isVehicleMatch = (d: any): boolean => {
         if (!d) return false;
@@ -1114,9 +1204,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const adminEmail = (d.adminEmail || d.createdBy || '').toLowerCase().trim();
 
         if (isSameTenantId(vTenant, tenantKey)) return true;
-        if (cleanUserEmail && (adminEmail === cleanUserEmail || d.createdBy?.toLowerCase() === cleanUserEmail || isAdmcledisonAccount(adminEmail))) return true;
-        if (userAdminEmail && (adminEmail === userAdminEmail || d.createdBy?.toLowerCase() === userAdminEmail || isAdmcledisonAccount(adminEmail))) return true;
-        if (isCurrentAdmcledison && (isAdmcledisonAccount(vTenant) || isAdmcledisonAccount(adminEmail))) return true;
+        if (cleanUserEmail && (adminEmail === cleanUserEmail || d.createdBy?.toLowerCase() === cleanUserEmail || (isCurrentAdmcledison && isAdmcledisonAccount(adminEmail)))) return true;
+        if (userAdminEmail && (adminEmail === userAdminEmail || d.createdBy?.toLowerCase() === userAdminEmail || (isCurrentAdmcledison && isAdmcledisonAccount(adminEmail)))) return true;
+        if (isCurrentAdmcledison && (isAdmcledisonAccount(vTenant) || isAdmcledisonAccount(adminEmail) || d.adminUid === 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2')) return true;
         if (isMichel) return true;
         return false;
       };
@@ -1125,37 +1215,35 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const d = docSnap?.data ? docSnap.data() : docSnap;
         if (!d || !isVehicleMatch(d)) return;
 
+        const vehId = docSnap.id || d.id;
+        if (!vehId) return;
+        const prevFound = foundVehiclesMap.get(vehId);
         const veh: Vehicle = {
-          id: docSnap.id || d.id,
+          id: vehId,
           tenantId: tenantKey,
-          name: d.name || 'Veículo',
-          code: d.code || '#01',
-          category: d.category || 'DRIFT',
-          status: d.status || 'disponivel',
-          batteryLevel: typeof d.batteryLevel === 'number' ? d.batteryLevel : 100,
-          totalRuns: typeof d.totalRuns === 'number' ? d.totalRuns : 0,
-          activeRentalId: d.activeRentalId || undefined,
-          imageUrl: d.imageUrl || undefined,
+          name: d.name || prevFound?.name || 'Veículo',
+          code: d.code || prevFound?.code || '#01',
+          category: d.category || prevFound?.category || 'DRIFT',
+          status: d.status || prevFound?.status || 'disponivel',
+          batteryLevel: typeof d.batteryLevel === 'number' ? d.batteryLevel : (prevFound?.batteryLevel ?? 100),
+          totalRuns: Math.max(typeof d.totalRuns === 'number' ? d.totalRuns : 0, prevFound?.totalRuns ?? 0),
+          activeRentalId: d.activeRentalId || prevFound?.activeRentalId || undefined,
+          imageUrl: d.imageUrl || prevFound?.imageUrl || undefined,
         };
         if (!isMockVehicle(veh)) {
           foundVehiclesMap.set(veh.id, veh);
         }
       };
 
-      if (snapVeiculos) snapVeiculos.forEach(processVehDoc);
+      snapVeiculosList.forEach((snap) => snap?.forEach?.(processVehDoc));
       if (cloudApiData && Array.isArray(cloudApiData.vehicles)) {
         cloudApiData.vehicles.forEach(processVehDoc);
       }
 
       const cloudVehicles = Array.from(foundVehiclesMap.values());
-      const finalVehicles = cloudVehicles.length > 0 ? cloudVehicles : (vehiclesState.length > 0 ? vehiclesState : getDefaultFleet(tenantKey));
-
-      setVehiclesState((prev) => {
-        const { merged } = mergeVehicles(prev, finalVehicles, tenantKey);
-        safeSetItem(STORAGE_KEYS.VEHICLES, JSON.stringify(merged));
-        safeSetItem(`driftpark_vehicles_${tenantKey}`, JSON.stringify(merged));
-        return merged;
-      });
+      const finalVehicles = cloudVehicles.length > 0
+        ? cloudVehicles
+        : (vehiclesState.length > 0 ? vehiclesState : getDefaultFleet(tenantKey));
 
       // 4. CORRIDAS / HISTÓRICO COM ISOLAMENTO MULTI-TENANT ESTRITO
       const foundRentalsMap = new Map<string, Rental>();
@@ -1168,20 +1256,13 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const rCreatedBy = (d.createdBy || '').toLowerCase().trim();
         const rUid = (d.adminUid || d.ownerUid || '').trim();
 
-        // Isolamento exclusivo para adm_cledison@outlook.com
-        if (
-          isCurrentAdmcledison ||
-          cleanUserEmail === 'adm_cledison@outlook.com' ||
-          userAdminEmail === 'adm_cledison@outlook.com' ||
-          tenantKey === 'tenant_adm_cledison_outlook_com' ||
-          tenantKey === 'tenant_admcledison_gmail_com' ||
-          isAdmcledisonAccount(tenantKey)
-        ) {
+        if (isCurrentAdmcledison) {
           return (
             rAdminEmail === 'adm_cledison@outlook.com' ||
             rCreatedBy === 'adm_cledison@outlook.com' ||
             rUid === 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2' ||
             isAdmcledisonAccount(rTenant) ||
+            isAdmcledisonAccount(rAdminEmail) ||
             isSameTenantId(rTenant, tenantKey)
           );
         }
@@ -1197,8 +1278,11 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const d = docSnap?.data ? docSnap.data() : docSnap;
         if (!d || !isRentalMatch(d)) return;
 
+        const rId = docSnap.id || d.id;
+        if (!rId || localDeletedSet.has(rId)) return;
+
         const rent: Rental = {
-          id: docSnap.id || d.id,
+          id: rId,
           tenantId: tenantKey,
           vehicleId: d.vehicleId,
           vehicleName: d.vehicleName,
@@ -1208,7 +1292,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           customerName: d.customerName || 'Piloto',
           customerPhone: d.customerPhone || '-',
           durationMinutes: d.durationMinutes || 10,
-          amount: d.amount || 0,
+          amount: Number(d.amount) || 0,
           paymentMethod: d.paymentMethod || 'PIX',
           paymentStatus: d.paymentStatus || 'PAGO',
           mode: d.mode || 'LIVRE',
@@ -1233,21 +1317,51 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       };
 
-      if (snapCorridas) snapCorridas.forEach(processRentalDoc);
+      snapCorridasList.forEach((snap) => snap?.forEach?.(processRentalDoc));
       if (cloudApiData && Array.isArray(cloudApiData.rentals)) {
         cloudApiData.rentals.forEach(processRentalDoc);
       }
 
       const cloudRentals = Array.from(foundRentalsMap.values()).sort(
-        (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+        (a, b) => (b.createdAt || b.startTime || 0) - (a.createdAt || a.startTime || 0)
       );
+
+      let mergedRentalsForReconcile: Rental[] = cloudRentals;
       setRentalsState((prev) => {
-        const { merged } = mergeRentals(prev, cloudRentals, tenantKey);
+        const { merged } = mergeRentals(prev, cloudRentals, tenantKey, apiDeletedIds);
+        mergedRentalsForReconcile = merged;
         safeSetItem(STORAGE_KEYS.RENTALS, JSON.stringify(merged));
+        safeSetItem(`driftpark_rentals_${tenantKey}`, JSON.stringify(merged));
         return merged;
       });
 
-      // 4. FILA DE ESPERA
+      // Atualiza veículos e reconcilia status (em_uso / disponivel) com corridas ativas/pausadas
+      const activeVehicleRentalMap = new Map<string, string>();
+      mergedRentalsForReconcile.forEach((r) => {
+        if ((r.status === 'ativa' || r.status === 'pausada') && r.vehicleId) {
+          activeVehicleRentalMap.set(r.vehicleId, r.id);
+        }
+      });
+
+      setVehiclesState((prev) => {
+        const basePrev = cloudVehicles.length > 0 ? prev.filter((v) => !isMockVehicle(v)) : prev;
+        const { merged } = mergeVehicles(basePrev, finalVehicles, tenantKey);
+        const reconciled = merged.map((v) => {
+          const activeRentId = activeVehicleRentalMap.get(v.id);
+          if (activeRentId) {
+            return { ...v, status: 'em_uso' as VehicleStatus, activeRentalId: activeRentId };
+          }
+          if (v.status === 'em_uso') {
+            return { ...v, status: 'disponivel' as VehicleStatus, activeRentalId: undefined };
+          }
+          return v;
+        });
+        safeSetItem(STORAGE_KEYS.VEHICLES, JSON.stringify(reconciled));
+        safeSetItem(`driftpark_vehicles_${tenantKey}`, JSON.stringify(reconciled));
+        return reconciled;
+      });
+
+      // 5. FILA DE ESPERA
       const foundQueueMap = new Map<string, QueueItem>();
       const isQueueMatch = (d: any): boolean => {
         if (!d) return false;
@@ -1255,8 +1369,8 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const qAdminEmail = (d.adminEmail || d.createdBy || '').toLowerCase().trim();
 
         if (isSameTenantId(qTenant, tenantKey)) return true;
-        if (cleanUserEmail && (qAdminEmail === cleanUserEmail || d.createdBy?.toLowerCase() === cleanUserEmail || isAdmcledisonAccount(qAdminEmail))) return true;
-        if (userAdminEmail && (qAdminEmail === userAdminEmail || d.createdBy?.toLowerCase() === userAdminEmail || isAdmcledisonAccount(qAdminEmail))) return true;
+        if (cleanUserEmail && (qAdminEmail === cleanUserEmail || d.createdBy?.toLowerCase() === cleanUserEmail || (isCurrentAdmcledison && isAdmcledisonAccount(qAdminEmail)))) return true;
+        if (userAdminEmail && (qAdminEmail === userAdminEmail || d.createdBy?.toLowerCase() === userAdminEmail || (isCurrentAdmcledison && isAdmcledisonAccount(qAdminEmail)))) return true;
         if (isCurrentAdmcledison && (isAdmcledisonAccount(qTenant) || isAdmcledisonAccount(qAdminEmail))) return true;
         if (isMichel) return true;
         return false;
@@ -1266,8 +1380,10 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const d = docSnap?.data ? docSnap.data() : docSnap;
         if (!d || !isQueueMatch(d)) return;
 
+        const qId = docSnap.id || d.id;
+        if (!qId) return;
         const item: QueueItem = {
-          id: docSnap.id || d.id,
+          id: qId,
           tenantId: tenantKey,
           customerName: d.customerName || 'Cliente',
           customerPhone: d.customerPhone || '',
@@ -1282,7 +1398,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       };
 
-      if (snapFila) snapFila.forEach(processQueueDoc);
+      snapFilaList.forEach((snap) => snap?.forEach?.(processQueueDoc));
       if (cloudApiData && Array.isArray(cloudApiData.queue)) {
         cloudApiData.queue.forEach(processQueueDoc);
       }
@@ -1292,44 +1408,53 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       );
       setQueueState((prev) => {
         const { merged } = mergeQueue(prev, cloudQueue, tenantKey);
+        safeSetItem(STORAGE_KEYS.QUEUE, JSON.stringify(merged));
         return merged;
       });
 
-      // 5. CONFIGURAÇÃO / PREÇOS DO TENANT
-      if (tenantDoc && tenantDoc.exists && tenantDoc.exists()) {
-        const d = tenantDoc.data();
-        if (d) {
-          setAllTenants((prev) => {
-            const exists = prev.some((t) => t.id === tenantKey);
-            if (exists) {
-              return prev.map((t) =>
-                t.id === tenantKey
-                  ? {
-                      ...t,
-                      name: d.name || t.name,
-                      city: d.city || t.city,
-                      pricing: d.pricing ? { ...t.pricing, ...d.pricing } : t.pricing,
-                    }
-                  : t
-              );
-            }
-            return [
-              ...prev,
-              {
-                id: tenantKey,
-                name: d.name || 'DRIFT PARK',
-                city: d.city || 'Pista Principal',
-                document: d.document || '00.000.000/0001-00',
-                active: true,
-                pricing: d.pricing || { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 },
-              },
-            ];
-          });
-        }
-      } else if (cloudApiData && cloudApiData.pricing) {
-        setAllTenants((prev) =>
-          prev.map((t) => (t.id === tenantKey ? { ...t, pricing: { ...t.pricing, ...cloudApiData.pricing } } : t))
-        );
+      // 6. CONFIGURAÇÃO / PREÇOS DO TENANT
+      const existingTenantDocs = tenantDocList.filter((d) => d && d.exists && d.exists());
+      const primaryFsDoc = existingTenantDocs.find((d) => d.id === tenantKey && d.data()?.pricing) ||
+        existingTenantDocs.find((d) => d.data()?.pricing) ||
+        existingTenantDocs[0];
+      const fsTenantData = primaryFsDoc?.data ? primaryFsDoc.data() : null;
+      const fsUpdatedAt = Number(fsTenantData?.updatedAt || 0);
+      const apiUpdatedAt = Number(cloudApiData?.updatedAt || 0);
+
+      const resolvedCloudPricing =
+        fsTenantData?.pricing && (!cloudApiData?.pricing || fsUpdatedAt >= apiUpdatedAt)
+          ? fsTenantData.pricing
+          : (cloudApiData?.pricing || fsTenantData?.pricing);
+
+      if (fsTenantData || cloudApiData?.pricing) {
+        tenantExistsInCloudRef.current.add(tenantKey);
+        const normalizedPricing = resolvedCloudPricing ? normalizePricingMap(resolvedCloudPricing) : undefined;
+        setAllTenants((prev) => {
+          const exists = prev.some((t) => t.id === tenantKey);
+          if (exists) {
+            return prev.map((t) =>
+              t.id === tenantKey
+                ? {
+                    ...t,
+                    name: fsTenantData?.name || cloudApiData?.name || t.name,
+                    city: fsTenantData?.city || cloudApiData?.city || t.city,
+                    pricing: normalizedPricing || t.pricing,
+                  }
+                : t
+            );
+          }
+          return [
+            ...prev,
+            {
+              id: tenantKey,
+              name: fsTenantData?.name || cloudApiData?.name || 'DRIFT PARK',
+              city: fsTenantData?.city || cloudApiData?.city || 'Pista Principal',
+              document: fsTenantData?.document || '00.000.000/0001-00',
+              active: true,
+              pricing: normalizedPricing || { ...DEFAULT_PRICING },
+            },
+          ];
+        });
       } else if (isCurrentAdmcledison) {
         const defaultTenantObj: Tenant = {
           id: 'tenant_adm_cledison_outlook_com',
@@ -1337,7 +1462,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           city: 'Pista Principal',
           document: '00.000.000/0001-00',
           active: true,
-          pricing: { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 },
+          pricing: { ...DEFAULT_PRICING },
         };
         setAllTenants((prev) => {
           if (prev.some((t) => t.id === defaultTenantObj.id)) return prev;
@@ -1345,19 +1470,19 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         });
       }
 
-      // 6. OPERADORES / EQUIPE VINCULADA AO ADMINISTRADOR
+      // 7. OPERADORES / EQUIPE VINCULADA AO ADMINISTRADOR
       const foundUsersMap = new Map<string, UserProfile>();
       const isUserMatch = (d: any): boolean => {
         if (!d) return false;
         const uTenant = d.tenantId || '';
         const email = (d.email || '').toLowerCase().trim();
         const dAdminEmail = (d.adminEmail || d.createdBy || '').toLowerCase().trim();
-        if (isMockEmail(email)) return false;
+        if (!email || isMockEmail(email)) return false;
         if (isOperatorDeleted(email, d.id)) return false;
 
         if (isSameTenantId(uTenant, tenantKey)) return true;
-        if (cleanUserEmail && (dAdminEmail === cleanUserEmail || email === cleanUserEmail || isAdmcledisonAccount(dAdminEmail))) return true;
-        if (userAdminEmail && (dAdminEmail === userAdminEmail || email === userAdminEmail || isAdmcledisonAccount(dAdminEmail))) return true;
+        if (cleanUserEmail && (dAdminEmail === cleanUserEmail || email === cleanUserEmail || (isCurrentAdmcledison && isAdmcledisonAccount(dAdminEmail)))) return true;
+        if (userAdminEmail && (dAdminEmail === userAdminEmail || email === userAdminEmail || (isCurrentAdmcledison && isAdmcledisonAccount(dAdminEmail)))) return true;
         if (isCurrentAdmcledison && (isAdmcledisonAccount(uTenant) || isAdmcledisonAccount(dAdminEmail) || isAdmcledisonAccount(email))) return true;
         if (isMichel) return true;
         return false;
@@ -1368,55 +1493,55 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         if (!d || !isUserMatch(d)) return;
 
         const email = (d.email || '').toLowerCase().trim();
+        const existing = foundUsersMap.get(email);
         foundUsersMap.set(email, {
-          id: docSnap.id || d.id,
-          name: d.name || email.split('@')[0],
+          id: docSnap.id || d.id || existing?.id || `usr_${email.replace(/[^a-zA-Z0-9]/g, '_')}`,
+          name: d.name || existing?.name || email.split('@')[0],
           email,
           role: d.role === 'admin' ? 'admin' : 'operador',
           tenantId: tenantKey,
-          phone: d.phone,
-          createdAt: d.createdAt || Date.now(),
-          adminEmail: d.adminEmail || d.createdBy,
-          adminName: d.adminName,
-          createdBy: d.createdBy,
+          phone: d.phone || existing?.phone,
+          createdAt: d.createdAt || existing?.createdAt || Date.now(),
+          adminEmail: d.adminEmail || d.createdBy || existing?.adminEmail,
+          adminName: d.adminName || existing?.adminName,
+          createdBy: d.createdBy || existing?.createdBy,
+          savedPassword: d.savedPassword || existing?.savedPassword,
         });
       };
 
-      if (snapUsers) snapUsers.forEach(processUserDoc);
+      snapUsersList.forEach((snap) => snap?.forEach?.(processUserDoc));
       if (cloudApiData && Array.isArray(cloudApiData.users)) {
         cloudApiData.users.forEach(processUserDoc);
       }
 
-      // Garante conta oficial do Administrador adm_cledison@outlook.com
-      if (!foundUsersMap.has('adm_cledison@outlook.com')) {
-        const admUser: UserProfile = {
-          id: 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2',
-          name: 'Admcledison',
-          email: 'adm_cledison@outlook.com',
-          role: 'admin',
-          tenantId: 'tenant_adm_cledison_outlook_com',
-          adminEmail: 'adm_cledison@outlook.com',
-          adminName: 'Admcledison',
-          createdAt: 1791926468433,
-          savedPassword: '123456',
-        };
-        foundUsersMap.set('adm_cledison@outlook.com', admUser);
-      }
+      if (isCurrentAdmcledison) {
+        if (!foundUsersMap.has('adm_cledison@outlook.com')) {
+          foundUsersMap.set('adm_cledison@outlook.com', {
+            id: 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2',
+            name: 'Admcledison',
+            email: 'adm_cledison@outlook.com',
+            role: 'admin',
+            tenantId: 'tenant_adm_cledison_outlook_com',
+            adminEmail: 'adm_cledison@outlook.com',
+            adminName: 'Admcledison',
+            createdAt: 1791926468433,
+            savedPassword: '123456',
+          });
+        }
 
-      // Garante o operador cadastrado carollimap1993 vinculado ao Administrador caso não tenha sido excluído
-      if (!foundUsersMap.has('carollimap1993@gmail.com') && !isOperatorDeleted('carollimap1993@gmail.com')) {
-        const carolUser: UserProfile = {
-          id: 'JBLyrtB5y3cSN8Xll1vypnxAGK02',
-          name: 'carollimap1993',
-          email: 'carollimap1993@gmail.com',
-          role: 'operador',
-          tenantId: 'tenant_adm_cledison_outlook_com',
-          adminEmail: 'adm_cledison@outlook.com',
-          adminName: 'Admcledison',
-          createdAt: 1792066542795,
-          savedPassword: '123456',
-        };
-        foundUsersMap.set('carollimap1993@gmail.com', carolUser);
+        if (!foundUsersMap.has('carollimap1993@gmail.com') && !isOperatorDeleted('carollimap1993@gmail.com')) {
+          foundUsersMap.set('carollimap1993@gmail.com', {
+            id: 'JBLyrtB5y3cSN8Xll1vypnxAGK02',
+            name: 'carollimap1993',
+            email: 'carollimap1993@gmail.com',
+            role: 'operador',
+            tenantId: 'tenant_adm_cledison_outlook_com',
+            adminEmail: 'adm_cledison@outlook.com',
+            adminName: 'Admcledison',
+            createdAt: 1792066542795,
+            savedPassword: '123456',
+          });
+        }
       }
 
       if (foundUsersMap.size > 0 || users.length > 0) {
@@ -1432,6 +1557,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     } catch (err) {
       console.warn('Aviso ao sincronizar do Firestore:', err);
     } finally {
+      cloudPullCompletedForTenantRef.current = tenantKey;
       setIsSyncing(false);
     }
   };
@@ -1525,7 +1651,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     try {
       await reconcilePendingWrites();
       await flushPendingWrites();
-      await pullFromFirestoreDirectly(activeTenantKey);
+      await pullFromFirestoreDirectly(activeTenantKey, currentUser);
       await loadHistoryFromCloud(true);
       const cData = await fetchTenantCloudData(activeTenantKey);
       if (cData) {
@@ -1559,11 +1685,10 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     reconcilePendingWrites().catch(() => {});
   }, []);
 
-  // Carga inicial assim que o componente é montado
   // Carga inicial e re-fetch automático sempre que o usuário logar ou mudar de sessão/tenant
   useEffect(() => {
-    if (activeTenantKey) {
-      pullFromFirestoreDirectly(activeTenantKey);
+    if (currentUser && activeTenantKey) {
+      pullFromFirestoreDirectly(activeTenantKey, currentUser);
     }
   }, [currentUser?.id, currentUser?.tenantId, activeTenantKey]);
 
@@ -1645,7 +1770,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           safeSetItem(STORAGE_KEYS.CURRENT_TENANT, userObj.tenantId);
 
           // Puxa imediatamente todos os dados da conta diretamente do Firebase Firestore em alta velocidade!
-          pullFromFirestoreDirectly(userObj.tenantId);
+          pullFromFirestoreDirectly(userObj.tenantId, userObj);
         } else if (email) {
           const defaultTenant = canonicalTenant;
 
@@ -1665,7 +1790,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           safeSetItem(STORAGE_KEYS.CURRENT_TENANT, defaultAdmin.tenantId);
           registerUserInCloud(defaultAdmin);
 
-          pullFromFirestoreDirectly(defaultAdmin.tenantId);
+          pullFromFirestoreDirectly(defaultAdmin.tenantId, defaultAdmin);
         }
       } else {
         const saved = safeGetItem(STORAGE_KEYS.CURRENT_USER);
@@ -1680,19 +1805,19 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
   // Sincronização periódica em nuvem automatizada e ultra-leve via servidor
   const lastServerSyncTimeRef = React.useRef<number>(0);
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
     let isMounted = true;
     let isExecuting = false;
 
     const syncTick = async () => {
       if (!isMounted || isExecuting) return;
-      if (typeof document !== 'undefined' && document.hidden) return; // Não gasta rede/bateria se a aba estiver em segundo plano
+      if (typeof document !== 'undefined' && document.hidden) return;
       isExecuting = true;
       try {
         const lastSync = lastServerSyncTimeRef.current;
         const cData = await fetchTenantCloudData(activeTenantKey, lastSync);
         if (!isMounted || !cData) return;
-        if (cData.unmodified) return; // Dados inalterados no servidor: economiza 100% de processamento
+        if (cData.unmodified) return;
 
         lastServerSyncTimeRef.current = cData.updatedAt || Date.now();
 
@@ -1703,8 +1828,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           });
         }
         if (Array.isArray(cData.rentals) && cData.rentals.length > 0) {
+          const deletedIds = Array.isArray(cData.deletedRentalIds) ? cData.deletedRentalIds : undefined;
           setRentalsState((prev) => {
-            const { merged } = mergeRentals(prev, cData.rentals, activeTenantKey);
+            const { merged } = mergeRentals(prev, cData.rentals, activeTenantKey, deletedIds);
             return merged;
           });
         }
@@ -1714,6 +1840,16 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             return merged;
           });
         }
+        if (cData.pricing) {
+          const normalizedPricing = normalizePricingMap(cData.pricing);
+          setAllTenants((prev) =>
+            prev.map((t) =>
+              t.id === activeTenantKey || t.id === currentTenant.id
+                ? { ...t, pricing: normalizedPricing }
+                : t
+            )
+          );
+        }
       } catch {
         // Silencioso em background
       } finally {
@@ -1721,18 +1857,18 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       }
     };
 
-    const interval = setInterval(syncTick, 90000); // Intervalo econômico de 90s
+    const interval = setInterval(syncTick, 90000);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [activeTenantKey]);
+  }, [activeTenantKey, currentUser, currentTenant.id]);
 
   // =========================================================================
   // 3. SINCRONIZAÇÃO EM TEMPO REAL: FROTA DE VEÍCULOS (veiculos)
   // =========================================================================
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
 
     const unsubs: (() => void)[] = [];
     const handleSnapshot = (snapshot: any) => {
@@ -1747,7 +1883,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
 
         const match =
           isSameTenantId(vTenant, activeTenantKey) ||
-          (cleanUserEmail && (adminEmail === cleanUserEmail || isAdmcledisonAccount(adminEmail))) ||
+          (cleanUserEmail && (adminEmail === cleanUserEmail || (isAdmcledisonAccount(activeTenantKey) && isAdmcledisonAccount(adminEmail)))) ||
           (isAdmcledisonAccount(activeTenantKey) && (isAdmcledisonAccount(vTenant) || isAdmcledisonAccount(adminEmail)));
 
         if (match) {
@@ -1773,7 +1909,6 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       });
 
       setVehiclesState((prev) => {
-        // Se houve exclusão de veículo pelo Firestore
         if (typeof snapshot.docChanges === 'function') {
           const removedIds = new Set<string>();
           snapshot.docChanges().forEach((change: any) => {
@@ -1794,7 +1929,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     };
 
     try {
-      const q = query(collection(db, 'veiculos'), where('tenantId', '==', activeTenantKey));
+      const q = isAdmcledisonAccount(activeTenantKey)
+        ? query(collection(db, 'veiculos'), where('tenantId', 'in', ADM_TENANT_ALIASES))
+        : query(collection(db, 'veiculos'), where('tenantId', '==', activeTenantKey));
       unsubs.push(
         onSnapshot(
           q,
@@ -1810,35 +1947,38 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [activeTenantKey, currentUser?.email]);
+  }, [activeTenantKey, currentUser?.email, currentUser?.id]);
 
   // =========================================================================
   // 4. SINCRONIZAÇÃO EM TEMPO REAL: CORRIDAS / TELEMETRIA (corridas)
-  // Sincroniza em tempo real todas as corridas do estabelecimento sem exigir índice composto!
   // =========================================================================
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
 
     const unsubs: (() => void)[] = [];
     const handleRentalSnapshot = (snapshot: any) => {
       const cloudRentals: Rental[] = [];
       const cleanUserEmail = (currentUser?.email || '').toLowerCase().trim();
+      const deletedSet = getDeletedRentalIds();
 
       snapshot.forEach((docSnap: any) => {
         const d = docSnap?.data ? docSnap.data() : docSnap;
         if (!d) return;
+        const rId = docSnap.id || d.id;
+        if (!rId || deletedSet.has(rId)) return;
+
         const rTenant = d.tenantId || '';
         const rAdminEmail = (d.adminEmail || d.createdBy || '').toLowerCase().trim();
 
         const match =
           isSameTenantId(rTenant, activeTenantKey) ||
-          (cleanUserEmail && (rAdminEmail === cleanUserEmail || isAdmcledisonAccount(rAdminEmail))) ||
+          (cleanUserEmail && (rAdminEmail === cleanUserEmail || (isAdmcledisonAccount(activeTenantKey) && isAdmcledisonAccount(rAdminEmail)))) ||
           (isAdmcledisonAccount(activeTenantKey) && (isAdmcledisonAccount(rTenant) || isAdmcledisonAccount(rAdminEmail)));
 
         if (match) {
           const isPaused = d.status === 'pausada';
           const rent: Rental = {
-            id: docSnap.id || d.id,
+            id: rId,
             tenantId: activeTenantKey,
             vehicleId: d.vehicleId,
             vehicleName: d.vehicleName,
@@ -1875,13 +2015,15 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       });
 
-      // 1. Atualiza estado de corridas
       let finalMergedRentals: Rental[] = [];
       setRentalsState((prev) => {
         const map = new Map<string, Rental>();
-        prev.forEach((r) => map.set(r.id, r));
+        prev.forEach((r) => {
+          if (r && r.id && !deletedSet.has(r.id)) {
+            map.set(r.id, r);
+          }
+        });
 
-        // Se uma corrida foi excluída no Firebase por outro dispositivo
         if (typeof snapshot.docChanges === 'function') {
           snapshot.docChanges().forEach((change: any) => {
             if (change.type === 'removed') {
@@ -1891,7 +2033,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
 
         cloudRentals.forEach((inc) => {
-          map.set(inc.id, inc);
+          if (!deletedSet.has(inc.id)) {
+            map.set(inc.id, inc);
+          }
         });
 
         const merged = Array.from(map.values()).sort(
@@ -1899,11 +2043,11 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         );
         finalMergedRentals = merged;
         safeSetItem(STORAGE_KEYS.RENTALS, JSON.stringify(merged));
+        safeSetItem(`driftpark_rentals_${activeTenantKey}`, JSON.stringify(merged));
         return merged;
       });
 
-      // 2. Sincroniza a disponibilidade e ocupação dos veículos com base nas corridas ativas/pausadas
-      const activeOrPausedVehicles = new Map<string, string>(); // vehicleId -> rentalId
+      const activeOrPausedVehicles = new Map<string, string>();
       (finalMergedRentals.length > 0 ? finalMergedRentals : cloudRentals).forEach((r) => {
         if ((r.status === 'ativa' || r.status === 'pausada') && r.vehicleId) {
           activeOrPausedVehicles.set(r.vehicleId, r.id);
@@ -1935,10 +2079,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     };
 
     try {
-      const q = query(
-        collection(db, 'corridas'),
-        where('tenantId', '==', activeTenantKey)
-      );
+      const q = isAdmcledisonAccount(activeTenantKey)
+        ? query(collection(db, 'corridas'), where('tenantId', 'in', ADM_TENANT_ALIASES))
+        : query(collection(db, 'corridas'), where('tenantId', '==', activeTenantKey));
       unsubs.push(
         onSnapshot(
           q,
@@ -1954,13 +2097,13 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [activeTenantKey, currentUser?.email]);
+  }, [activeTenantKey, currentUser?.email, currentUser?.id]);
 
   // =========================================================================
   // 5. SINCRONIZAÇÃO EM TEMPO REAL: FILA DE ESPERA (fila)
   // =========================================================================
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
 
     const unsubs: (() => void)[] = [];
     const handleQueueSnapshot = (snapshot: any) => {
@@ -1975,7 +2118,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
 
         const match =
           isSameTenantId(qTenant, activeTenantKey) ||
-          (cleanUserEmail && (qAdminEmail === cleanUserEmail || isAdmcledisonAccount(qAdminEmail))) ||
+          (cleanUserEmail && (qAdminEmail === cleanUserEmail || (isAdmcledisonAccount(activeTenantKey) && isAdmcledisonAccount(qAdminEmail)))) ||
           (isAdmcledisonAccount(activeTenantKey) && (isAdmcledisonAccount(qTenant) || isAdmcledisonAccount(qAdminEmail)));
 
         if (match) {
@@ -2005,7 +2148,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     };
 
     try {
-      const q = query(collection(db, 'fila'), where('tenantId', '==', activeTenantKey));
+      const q = isAdmcledisonAccount(activeTenantKey)
+        ? query(collection(db, 'fila'), where('tenantId', 'in', ADM_TENANT_ALIASES))
+        : query(collection(db, 'fila'), where('tenantId', '==', activeTenantKey));
       unsubs.push(
         onSnapshot(
           q,
@@ -2021,13 +2166,13 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [activeTenantKey, currentUser?.email]);
+  }, [activeTenantKey, currentUser?.email, currentUser?.id]);
 
   // =========================================================================
   // 6. SINCRONIZAÇÃO EM TEMPO REAL: CONFIGURAÇÃO / PREÇOS DA PISTA (tenants)
   // =========================================================================
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
 
     let unsubscribe = () => {};
     try {
@@ -2037,10 +2182,12 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           if (docSnap.exists()) {
             const d = docSnap.data();
             if (d && d.pricing) {
+              tenantExistsInCloudRef.current.add(activeTenantKey);
+              const normalizedPricing = normalizePricingMap(d.pricing);
               setAllTenants((prev) =>
                 prev.map((t) =>
                   t.id === activeTenantKey || t.id === currentTenant.id
-                    ? { ...t, pricing: { ...t.pricing, ...d.pricing } }
+                    ? { ...t, pricing: normalizedPricing }
                     : t
                 )
               );
@@ -2053,18 +2200,19 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       );
     } catch {}
     return () => unsubscribe();
-  }, [activeTenantKey, currentTenant.id]);
+  }, [activeTenantKey, currentTenant.id, currentUser?.id]);
 
   // =========================================================================
   // 7. SINCRONIZAÇÃO EM TEMPO REAL: EQUIPE E OPERADORES (users)
-  // Filtrado por tenantId evitando download desnecessário de outras pistas
   // =========================================================================
   useEffect(() => {
-    if (!activeTenantKey) return;
+    if (!currentUser || !activeTenantKey) return;
 
     let unsubscribe = () => {};
     try {
-      const q = query(collection(db, 'users'), where('tenantId', '==', activeTenantKey));
+      const q = isAdmcledisonAccount(activeTenantKey)
+        ? query(collection(db, 'users'), where('tenantId', 'in', ADM_TENANT_ALIASES))
+        : query(collection(db, 'users'), where('tenantId', '==', activeTenantKey));
       unsubscribe = onSnapshot(
         q,
         (snapshot) => {
@@ -2079,7 +2227,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
               name: d.name || d.email.split('@')[0],
               email: d.email.toLowerCase().trim(),
               role: d.role === 'admin' ? 'admin' : 'operador',
-              tenantId: d.tenantId || activeTenantKey,
+              tenantId: activeTenantKey,
               phone: d.phone,
               createdAt: d.createdAt || Date.now(),
               adminEmail: d.adminEmail || d.createdBy,
@@ -2103,27 +2251,26 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     } catch {}
 
     return () => unsubscribe();
-  }, [activeTenantKey]);
+  }, [activeTenantKey, currentUser?.id]);
 
   // =========================================================================
-  // SINCRONIZAÇÃO INTELIGENTE: MIGRAÇÃO DOS DADOS LOCAIS DO CLIENTE PARA A NUVEM
-  // Garante que as informações que já foram salvas localmente no aparelho do cliente
-  // subam diretamente para a nuvem sob o tenantId dele de forma 100% não-bloqueante (executa apenas 1x)
+  // SINCRONIZAÇÃO INTELIGENTE: MIGRAÇÃO SEGURA DOS DADOS LOCAIS PARA A NUVEM
+  // Só executa após a nuvem ser consultada primeiro, para nunca sobrescrever dados do servidor/Firestore
   // =========================================================================
   const migrationRanRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (!activeTenantKey || migrationRanRef.current === activeTenantKey) return;
+    if (!currentUser || !activeTenantKey || migrationRanRef.current === activeTenantKey) return;
+    if (isSyncing || cloudPullCompletedForTenantRef.current !== activeTenantKey) return;
     migrationRanRef.current = activeTenantKey;
 
     const migrateLocalDataToCloud = async () => {
       try {
         const lastMigrationKey = `driftpark_migrated_${activeTenantKey}`;
         const lastMigrated = safeGetItem(lastMigrationKey);
-        // Se já sincronizou o backup local nos últimos 30 minutos, não reenvia o banco inteiro para a nuvem
         if (lastMigrated && Date.now() - Number(lastMigrated) < 30 * 60 * 1000) {
           return;
         }
-        // 1. Veículos que já existem no aparelho do cliente (apenas veículos reais)
+
         let clientVehicles: Vehicle[] = [];
         const rawVeh = safeGetItem(STORAGE_KEYS.VEHICLES);
         if (rawVeh) {
@@ -2138,15 +2285,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             }
           } catch {}
         }
-        if (clientVehicles.length === 0 && vehiclesState.length > 0) {
-          clientVehicles = vehiclesState.filter(
-            (v) =>
-              !isMockVehicle(v) &&
-              (v.tenantId === activeTenantKey || v.tenantId === 'tenant_drift_01')
-          );
-        }
 
-        // 2. Corridas e Histórico que já existem no aparelho do cliente (apenas corridas reais)
         let clientRentals: Rental[] = [];
         const rawRent = safeGetItem(STORAGE_KEYS.RENTALS);
         if (rawRent) {
@@ -2161,15 +2300,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             }
           } catch {}
         }
-        if (clientRentals.length === 0 && rentalsState.length > 0) {
-          clientRentals = rentalsState.filter(
-            (r) =>
-              !isMockRental(r) &&
-              (r.tenantId === activeTenantKey || r.tenantId === 'tenant_drift_01')
-          );
-        }
 
-        // 3. Operadores reais que o cliente já cadastrou no aparelho
         let clientOps: UserProfile[] = [];
         const rawUsers = safeGetItem(STORAGE_KEYS.USERS);
         if (rawUsers) {
@@ -2186,7 +2317,6 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           } catch {}
         }
 
-        // 4. Fila de espera que já existe no aparelho do cliente
         let clientQueue: QueueItem[] = [];
         const rawQueue = safeGetItem(STORAGE_KEYS.QUEUE);
         if (rawQueue) {
@@ -2201,27 +2331,20 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             }
           } catch {}
         }
-        if (clientQueue.length === 0 && queueState.length > 0) {
-          clientQueue = queueState.filter(
-            (q) =>
-              !isMockQueue(q) &&
-              (q.tenantId === activeTenantKey || q.tenantId === 'tenant_drift_01')
-          );
-        }
 
-        // Sobe os dados limpos do cliente diretamente para a API em Nuvem do servidor
+        const tenantAlreadyInCloud = tenantExistsInCloudRef.current.has(activeTenantKey);
+
         if (clientVehicles.length > 0 || clientRentals.length > 0 || clientQueue.length > 0 || clientOps.length > 0) {
           syncTenantToCloud(activeTenantKey, {
             ...(clientVehicles.length > 0 ? { vehicles: clientVehicles } : {}),
             ...(clientRentals.length > 0 ? { rentals: clientRentals } : {}),
             ...(clientQueue.length > 0 ? { queue: clientQueue } : {}),
             ...(clientOps.length > 0 ? { users: clientOps } : {}),
-            pricing: currentTenant?.pricing,
+            ...(!tenantAlreadyInCloud && currentTenant?.pricing ? { pricing: currentTenant.pricing } : {}),
           }).catch(() => {});
         }
 
-        // Garante configurações do tenant no Firestore sem re-escrever histórico inteiro
-        if (!getIsFirestoreQuotaExceeded() && currentTenant && currentTenant.pricing) {
+        if (!tenantAlreadyInCloud && !getIsFirestoreQuotaExceeded() && currentTenant && currentTenant.pricing) {
           saveDocToCloud('tenants', activeTenantKey, {
             id: activeTenantKey,
             name: currentTenant.name || 'DRIFT PARK',
@@ -2238,13 +2361,12 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       }
     };
 
-    // Executa em idle/próximo frame para não concorrer com a renderização da interface
     const timer = setTimeout(() => {
       migrateLocalDataToCloud();
-    }, 1500);
+    }, 1000);
 
     return () => clearTimeout(timer);
-  }, [activeTenantKey]);
+  }, [activeTenantKey, currentUser, isSyncing]);
 
   // Auth functions with Firebase project gympulse-personal & Cloud Server
   const register = async (name: string, email: string, password: string) => {
@@ -2377,12 +2499,28 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
 
     const localMatch = users.find((u) => u.email.toLowerCase() === trimmedEmail);
 
-    // Validação de senha local caso usuário já possua senha cadastrada
-    if (localMatch?.savedPassword && localMatch.savedPassword !== effectivePassword) {
+    // Autenticação no Firebase Auth primeiro (garante sessão válida e valida senha real)
+    let firebaseAuthenticated = false;
+    try {
+      await setPersistence(auth, browserLocalPersistence).catch(() => {});
+      await signInWithEmailAndPassword(auth, trimmedEmail, effectivePassword);
+      firebaseAuthenticated = true;
+    } catch (authErr: any) {
+      if (authErr?.code === 'auth/user-not-found' || authErr?.code === 'auth/invalid-credential') {
+        if (!localMatch?.savedPassword || localMatch.savedPassword === effectivePassword) {
+          try {
+            await createUserWithEmailAndPassword(auth, trimmedEmail, effectivePassword);
+            firebaseAuthenticated = true;
+          } catch {}
+        }
+      }
+    }
+
+    if (!firebaseAuthenticated && localMatch?.savedPassword && localMatch.savedPassword !== effectivePassword) {
       return { success: false, message: 'Senha incorreta. Verifique e tente novamente.' };
     }
 
-    // 1. RESOLUÇÃO RÁPIDA E PARALELA DO PERFIL NO FIREBASE E NA NUVEM (MÁX 800ms)
+    // 1. RESOLUÇÃO RÁPIDA E PARALELA DO PERFIL NO FIREBASE E NA NUVEM
     let cloudProfile: any = null;
     let cloudApiUser: any = null;
     try {
@@ -2415,7 +2553,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       };
     } else if (trimmedEmail === 'carollimap1993@gmail.com') {
       profile = {
-        id: 'usr_op_carollimap1993',
+        id: 'JBLyrtB5y3cSN8Xll1vypnxAGK02',
         name: 'carollimap1993',
         email: 'carollimap1993@gmail.com',
         role: 'operador',
@@ -2449,76 +2587,36 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       };
     }
 
-    // 2. ISOLAMENTO MULTI-TENANT: Limpa a memória apenas se estiver trocando para um tenant totalmente diferente
-    if (activeTenantKey && !isSameTenantId(activeTenantKey, profile.tenantId)) {
+    // 2. ISOLAMENTO MULTI-TENANT: Limpa memória se estiver trocando de tenant ou vindo da tela de login
+    if (!currentUser || (activeTenantKey && !isSameTenantId(activeTenantKey, profile.tenantId))) {
       setVehiclesState([]);
       setRentalsState([]);
       setQueueState([]);
     }
 
+    cloudPullCompletedForTenantRef.current = null;
+    migrationRanRef.current = null;
+
     setCurrentUser(profile);
     setCurrentTenantId(profile.tenantId);
 
-    // Restaura frota e dados em cache imediatamente para o usuário/operador ter acesso instantâneo
+    // Restaura cache específico deste tenant enquanto puxa da nuvem
     try {
-      const cachedVehiclesStr =
-        safeGetItem(`driftpark_vehicles_${profile.tenantId}`) || safeGetItem(STORAGE_KEYS.VEHICLES);
-      let vehsToSet: Vehicle[] = [];
+      const cachedVehiclesStr = safeGetItem(`driftpark_vehicles_${profile.tenantId}`);
       if (cachedVehiclesStr) {
         const parsed = JSON.parse(cachedVehiclesStr);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const validVehs = parsed.filter((v: any) => !isMockVehicle(v));
-          if (validVehs.length > 0) {
-            vehsToSet = validVehs;
-          }
+          setVehiclesState(parsed.filter((v: any) => !isMockVehicle(v)));
         }
       }
-      if (
-        vehsToSet.length === 0 &&
-        (profile.tenantId === 'tenant_adm_cledison_outlook_com' || isAdmcledisonAccount(profile.tenantId))
-      ) {
-        vehsToSet = INITIAL_VEHICLES;
-      }
-      if (vehsToSet.length > 0) {
-        setVehiclesState(vehsToSet);
-      }
-      const cachedRentals = safeGetItem(STORAGE_KEYS.RENTALS);
+      const cachedRentals = safeGetItem(`driftpark_rentals_${profile.tenantId}`);
       if (cachedRentals) {
         const parsedR = JSON.parse(cachedRentals);
         if (Array.isArray(parsedR) && parsedR.length > 0) {
           setRentalsState(parsedR.filter((r: any) => !isMockRental(r)));
         }
       }
-      const cachedQueue = safeGetItem(STORAGE_KEYS.QUEUE);
-      if (cachedQueue) {
-        const parsedQ = JSON.parse(cachedQueue);
-        if (Array.isArray(parsedQ) && parsedQ.length > 0) {
-          setQueueState(parsedQ.filter((q: any) => !isMockQueue(q)));
-        }
-      }
     } catch {}
-
-    // Puxa imediatamente os dados salvos no servidor local para exibição instantânea
-    fetchTenantCloudData(profile.tenantId).then((cData) => {
-      if (cData && Array.isArray(cData.vehicles) && cData.vehicles.length > 0) {
-        setVehiclesState((prev) => {
-          const { merged } = mergeVehicles(prev, cData.vehicles, profile.tenantId);
-          safeSetItem(STORAGE_KEYS.VEHICLES, JSON.stringify(merged));
-          safeSetItem(`driftpark_vehicles_${profile.tenantId}`, JSON.stringify(merged));
-          return merged;
-        });
-      }
-      if (cData && Array.isArray(cData.rentals) && cData.rentals.length > 0) {
-        setRentalsState((prev) => {
-          const { merged } = mergeRentals(prev, cData.rentals, profile.tenantId);
-          safeSetItem(STORAGE_KEYS.RENTALS, JSON.stringify(merged));
-          return merged;
-        });
-      }
-      if (cData && Array.isArray(cData.queue)) {
-        setQueueState(cData.queue);
-      }
-    }).catch(() => {});
 
     setUsers((prev) => {
       const filtered = prev.filter((u) => u.email.toLowerCase() !== trimmedEmail && u.id !== profile.id);
@@ -2528,38 +2626,17 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     safeSetItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(profile));
     safeSetItem(STORAGE_KEYS.CURRENT_TENANT, profile.tenantId);
 
+    // 3. PUXA TODOS OS DADOS DA NUVEM (FIRESTORE + SERVIDOR) ANTES DE CONCLUIR O LOGIN
+    try {
+      await Promise.race([
+        pullFromFirestoreDirectly(profile.tenantId, profile),
+        new Promise((resolve) => setTimeout(resolve, 4500)),
+      ]);
+    } catch (syncErr) {
+      console.warn('[Sync] Aviso ao puxar dados na entrada:', syncErr);
+    }
+
     playTone('start');
-
-    // 3. SINCRONIZAÇÃO EM SEGUNDO PLANO (PUXA DIRETAMENTE DO FIREBASE SEM TRAVAR A TELA)
-    (async () => {
-      try {
-        // Força o Firebase a lembrar do usuário e do histórico localmente
-        try {
-          await setPersistence(auth, browserLocalPersistence);
-        } catch (persErr: any) {
-          console.error("Erro na persistência:", persErr?.message);
-        }
-
-        // Autentica ou cria credencial no Firebase Auth silenciosamente
-        try {
-          await signInWithEmailAndPassword(auth, trimmedEmail, effectivePassword);
-        } catch (authErr: any) {
-          if (authErr?.code === 'auth/user-not-found' || authErr?.code === 'auth/invalid-credential') {
-            try {
-              await createUserWithEmailAndPassword(auth, trimmedEmail, effectivePassword);
-            } catch {}
-          }
-        }
-      } catch {}
-
-      // Carrega dados da nuvem para este tenant de forma segura e econômica
-      try {
-        await pullFromFirestoreDirectly(profile.tenantId);
-      } catch (bgErr) {
-        console.warn('[Sync] Sincronização em segundo plano concluída com aviso:', bgErr);
-      }
-    })();
-
     return { success: true };
   };
 
@@ -2642,7 +2719,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       }).catch(() => {});
 
-      pullFromFirestoreDirectly(admProfile.tenantId);
+      pullFromFirestoreDirectly(admProfile.tenantId, admProfile);
     } else {
       const opProfile: UserProfile = {
         id: 'JBLyrtB5y3cSN8Xll1vypnxAGK02',
@@ -2709,7 +2786,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       }).catch(() => {});
 
-      pullFromFirestoreDirectly(opProfile.tenantId);
+      pullFromFirestoreDirectly(opProfile.tenantId, opProfile);
     }
     playTone('click');
   };
@@ -3645,19 +3722,54 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     playTone('finish');
   };
 
-  const updatePriceTier = (durationMinutes: number, price: number) => {
-    const updatedPricing = { ...currentTenant.pricing, [durationMinutes]: price };
-    setAllTenants((prev) =>
-      prev.map((t) =>
+  const persistPricingToCloud = (normalizedPricing: Record<number, number>) => {
+    tenantExistsInCloudRef.current.add(activeTenantKey);
+    setAllTenants((prev) => {
+      const updated = prev.map((t) =>
         t.id === currentTenant.id || t.id === activeTenantKey
-          ? { ...t, pricing: updatedPricing }
+          ? { ...t, pricing: normalizedPricing }
           : t
-      )
-    );
+      );
+      safeSetItem(STORAGE_KEYS.TENANTS, JSON.stringify(updated));
+      return updated;
+    });
 
-    saveDocToCloud('tenants', activeTenantKey, { pricing: updatedPricing, updatedAt: Date.now() });
-    updatePricingCloud(activeTenantKey, updatedPricing);
+    replaceDocInCloud('tenants', activeTenantKey, {
+      id: activeTenantKey,
+      name: currentTenant.name || 'DRIFT PARK',
+      city: currentTenant.city || 'Pista Principal',
+      document: currentTenant.document || '00.000.000/0001-00',
+      active: true,
+      pricing: normalizedPricing,
+      updatedAt: Date.now(),
+    }).catch(() => {});
+    updatePricingCloud(activeTenantKey, normalizedPricing, true);
+  };
+
+  const updatePriceTier = (durationMinutes: number, price: number, previousDurationMinutes?: number) => {
+    const mins = Math.round(Number(durationMinutes));
+    const val = Number(price);
+    if (!Number.isFinite(mins) || mins <= 0 || !Number.isFinite(val) || val <= 0) return;
+
+    const nextPricing: Record<number, number> = { ...(currentTenant.pricing || {}) };
+    if (previousDurationMinutes !== undefined && previousDurationMinutes !== mins) {
+      delete nextPricing[previousDurationMinutes];
+    }
+    nextPricing[mins] = val;
+
+    const normalizedPricing = normalizePricingMap(nextPricing);
+    persistPricingToCloud(normalizedPricing);
     playTone('click');
+  };
+
+  const removePriceTier = (durationMinutes: number) => {
+    const nextPricing: Record<number, number> = { ...(currentTenant.pricing || {}) };
+    const keys = Object.keys(nextPricing);
+    if (keys.length <= 1) return;
+    delete nextPricing[durationMinutes];
+    const normalizedPricing = normalizePricingMap(nextPricing);
+    persistPricingToCloud(normalizedPricing);
+    playTone('alert');
   };
 
   return (
@@ -3714,6 +3826,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         callQueueItemToTrack,
         exportDailyReport,
         updatePriceTier,
+        removePriceTier,
         playSound: playTone,
       }}
     >

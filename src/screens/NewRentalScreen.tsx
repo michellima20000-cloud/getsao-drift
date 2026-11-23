@@ -89,12 +89,24 @@ export const NewRentalScreen: React.FC = () => {
 
   // Price calculation
   const tenantPricing = currentTenant?.pricing || { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 };
+  const durationOptions = React.useMemo(() => {
+    const keys = Object.keys(tenantPricing)
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => a - b);
+    return keys.length > 0 ? keys : [5, 10, 15, 20, 30];
+  }, [tenantPricing]);
+
+  useEffect(() => {
+    if (!prefilledQueueItem && durationOptions.length > 0 && !durationOptions.includes(durationMinutes)) {
+      setDurationMinutes(durationOptions[0]);
+    }
+  }, [durationOptions, durationMinutes, prefilledQueueItem]);
+
   const calculatedPrice =
     mode === 'manual'
       ? parseFloat(manualCustomPrice) || 0
       : (tenantPricing[durationMinutes] || (durationMinutes * 2.5));
-
-  const durationOptions = [5, 10, 15, 20, 30];
 
   const executeRentalStart = () => {
     timersRef.current.forEach(clearTimeout);

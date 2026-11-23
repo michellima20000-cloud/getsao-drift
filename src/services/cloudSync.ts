@@ -186,13 +186,14 @@ export async function clearQueueCloud(tenantId: string): Promise<void> {
 
 export async function updatePricingCloud(
   tenantId: string,
-  pricing: Record<number, number>
+  pricing: Record<number, number>,
+  replace = true
 ): Promise<void> {
   if (!tenantId || !pricing) return;
   try {
     await apiFetch(`/api/cloud/tenants/${encodeURIComponent(tenantId)}/pricing`, {
       method: 'POST',
-      body: JSON.stringify({ pricing }),
+      body: JSON.stringify({ pricing, replace }),
     });
   } catch (err) {
     console.warn('Aviso ao atualizar preços na nuvem:', err);
