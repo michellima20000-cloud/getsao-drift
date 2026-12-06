@@ -448,6 +448,14 @@ const DEBOUNCE_DELAY_MS = 2000; // Janela inteligente para agregar alterações 
 const MAX_WAIT_MS = 5000; // Limite máximo para forçar envio
 let isFlushing = false;
 
+export function cancelPendingWritesFor(collectionName: string, docId: string): void {
+  if (!collectionName || !docId) return;
+  const key = `${collectionName}/${docId}`;
+  pendingBatch.delete(key);
+  lastCommittedHashes.delete(key);
+  persistPendingBatch();
+}
+
 export function getPendingWritesCount(): number {
   return pendingBatch.size;
 }

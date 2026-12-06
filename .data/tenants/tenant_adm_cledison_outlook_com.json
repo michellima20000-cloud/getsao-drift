@@ -2127,5 +2127,22 @@
       "savedPassword": "123456"
     }
   ],
-  "updatedAt": 1792407528815
+  "updatedAt": 1795085928815,
+  "planExpiresAt": 1795085928815,
+  "subscriptionStatus": "expirada",
+  "notifications": [
+    {
+      "id": "notif_tenant_adm_cledison_outlook_com_expired_1795085928815",
+      "tenantId": "tenant_adm_cledison_outlook_com",
+      "recipientEmail": "adm_cledison@outlook.com",
+      "title": "Assinatura Vencida — Renovação Necessária",
+      "message": "Sua assinatura do Drift Park venceu em 19/11/2026. Realize o pagamento via Pix e envie ao administrador para ativar. Após o Pix, sua conta será ativada por +1 mês.",
+      "type": "expired",
+      "daysRemaining": -16,
+      "expiresAt": 1795085928815,
+      "read": false,
+      "createdAt": 1796528901821,
+      "createdBy": "sistema"
+    }
+  ]
 }

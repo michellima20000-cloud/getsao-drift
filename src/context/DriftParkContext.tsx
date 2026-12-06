@@ -11,6 +11,10 @@ import {
   PaymentStatus,
   RentalMode,
   UserRole,
+  AccountNotification,
+  MasterBillingConfig,
+  MonitoredAccountSummary,
+  SubscriptionStatus,
 } from '../types';
 import {
   INITIAL_TENANTS,
@@ -59,6 +63,7 @@ import {
   subscribeFirestoreQuota,
   flushPendingWrites,
   reconcilePendingWrites,
+  cancelPendingWritesFor,
   limit,
   FIRESTORE_UPGRADE_URL,
   OperationType,
@@ -80,11 +85,78 @@ import {
   findUserInCloudByEmail,
   registerUserInCloud,
   deleteOperatorCloud,
+  fetchMasterAccountsCloud,
+  validateTenantAccountCloud,
+  sendTenantNotificationCloud,
+  checkAllExpirationsCloud,
+  fetchMasterBillingConfigCloud,
+  saveMasterBillingConfigCloud,
+  fetchTenantNotificationsCloud,
+  markNotificationReadCloud,
+  deleteTenantAccountCloud,
+  deleteMasterUserCloud,
 } from '../services/cloudSync';
 import { safeSetItem, safeGetItem, safeRemoveItem } from '../utils/safeStorage';
 
+export const SUPER_ADMIN_EMAIL = 'michel.lima20000@gmail.com';
+const SUPER_ADMIN_EMAILS = new Set([
+  'michel.lima20000@gmail.com',
+  'michel.lima2000@gmail.com',
+]);
+
+export function isSuperAdminEmail(email?: string | null): boolean {
+  return Boolean(email && SUPER_ADMIN_EMAILS.has(email.toLowerCase().trim()));
+}
+
+const LEGACY_ALIAS_EMAILS = new Set([
+  'admcledison@gmail.com',
+  'adm.cledson@gmail.com',
+  'adm_cledison@gmail.com',
+  'michellimasilva979@gmail.com',
+  'michelsilvallima123@gmail.com',
+  'michel.lima2000@gmail.com',
+]);
+
+export function isLegacyAliasEmail(email?: string | null): boolean {
+  return Boolean(email && LEGACY_ALIAS_EMAILS.has(email.toLowerCase().trim()));
+}
+
+function isMichelAliasToken(str?: string | null): boolean {
+  if (!str) return false;
+  const clean = str.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return (
+    clean === 'tenantdrift01' ||
+    clean === 'drift01' ||
+    clean.includes('michellima') ||
+    clean.includes('michelsilvallima') ||
+    clean === '8vmouomtiqbzegeq9dkt8bppha2'
+  );
+}
+
+function addMonthsToTimestamp(baseTs: number, months: number): number {
+  const d = new Date(baseTs);
+  d.setMonth(d.getMonth() + months);
+  return d.getTime();
+}
+
+function computeDaysRemaining(planExpiresAt?: number): number | null {
+  if (!planExpiresAt || !Number.isFinite(Number(planExpiresAt))) return null;
+  const diff = Number(planExpiresAt) - Date.now();
+  return Math.ceil(diff / (24 * 60 * 60 * 1000));
+}
+
+function computeSubscriptionStatus(t: Partial<Tenant> | null | undefined): SubscriptionStatus {
+  if (t?.isSuspended || t?.active === false) return 'bloqueada';
+  const days = computeDaysRemaining(t?.planExpiresAt);
+  if (days === null) return 'pendente';
+  if (days <= 0) return 'expirada';
+  if (days <= 30) return 'vencendo';
+  return 'ativa';
+}
+
 interface DriftParkContextType {
   currentUser: UserProfile | null;
+  isSuperAdmin: boolean;
   currentTenant: Tenant;
   allTenants: Tenant[];
   vehicles: Vehicle[];
@@ -92,8 +164,8 @@ interface DriftParkContextType {
   rentals: Rental[];
   queue: QueueItem[];
   users: UserProfile[];
-  activeTab: 'inicio' | 'novo' | 'historico' | 'fila' | 'gestao';
-  setActiveTab: (tab: 'inicio' | 'novo' | 'historico' | 'fila' | 'gestao') => void;
+  activeTab: 'inicio' | 'novo' | 'historico' | 'fila' | 'gestao' | 'master';
+  setActiveTab: (tab: 'inicio' | 'novo' | 'historico' | 'fila' | 'gestao' | 'master') => void;
   prefilledQueueItem: QueueItem | null;
   setPrefilledQueueItem: (item: QueueItem | null) => void;
   isFirestoreOnline: boolean;
@@ -107,6 +179,45 @@ interface DriftParkContextType {
   syncWithCloudNow: () => Promise<void>;
   loadHistoryFromCloud: (force?: boolean) => Promise<void>;
   getSynchronizedNow: () => number;
+
+  // Super Admin & Billing Notifications
+  accountNotifications: AccountNotification[];
+  unreadNotificationsCount: number;
+  masterBillingConfig: MasterBillingConfig;
+  monitoredAccounts: MonitoredAccountSummary[];
+  loadingMonitoredAccounts: boolean;
+  loadMonitoredAccounts: () => Promise<void>;
+  validateAccountSubscription: (
+    tenantId: string,
+    options: {
+      monthsToAdd?: number;
+      paymentDate?: number;
+      customExpiresAt?: number;
+      amount?: number;
+      suspend?: boolean;
+      notes?: string;
+      ownerEmail?: string;
+      ownerName?: string;
+      parkName?: string;
+    }
+  ) => Promise<boolean>;
+  sendBillingNotification: (
+    tenantId: string,
+    payload: {
+      type: AccountNotification['type'];
+      title: string;
+      message: string;
+      recipientEmail?: string;
+      daysRemaining?: number;
+      expiresAt?: number;
+    }
+  ) => Promise<boolean>;
+  runExpirationWarningsSweep: () => Promise<number>;
+  saveMasterBillingConfig: (config: Partial<MasterBillingConfig>) => Promise<boolean>;
+  deleteAccountAsSuperAdmin: (tenantId: string) => Promise<boolean>;
+  deleteUserAsSuperAdmin: (tenantId: string, userId: string, userEmail: string) => Promise<boolean>;
+  cleanupDuplicateAccountsAsSuperAdmin: () => Promise<{ removedTenants: number; removedUsers: number }>;
+  markAccountNotificationRead: (notificationId?: string) => Promise<void>;
 
   // Auth & Multi-tenant actions
   login: (email: string, password?: string) => Promise<{ success: boolean; message?: string }>;
@@ -345,11 +456,29 @@ function isSameTenantId(t1?: string, t2?: string): boolean {
   const clean1 = t1.toLowerCase().replace(/[^a-z0-9]/g, '');
   const clean2 = t2.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (clean1 === clean2) return true;
-  const isAdm1 = clean1.includes('admcledison') || clean1.includes('admcledson') || clean1.includes('clecio') || clean1.includes('outlook') || clean1.includes('1791633952871');
-  const isAdm2 = clean2.includes('admcledison') || clean2.includes('admcledson') || clean2.includes('clecio') || clean2.includes('outlook') || clean2.includes('1791633952871');
+  const isAdm1 =
+    clean1.includes('admcledison') ||
+    clean1.includes('admcledson') ||
+    clean1.includes('clecio') ||
+    clean1.includes('cledisonoutlook') ||
+    clean1.includes('cledsonoutlook') ||
+    clean1.includes('1791633952871') ||
+    clean1 === 'x9ltaz0ramtyopmzehvoytdavx2' ||
+    clean1 === 'x9ltaz0ramtyopmzelhvoytdavx2' ||
+    clean1 === 'usradmcledison';
+  const isAdm2 =
+    clean2.includes('admcledison') ||
+    clean2.includes('admcledson') ||
+    clean2.includes('clecio') ||
+    clean2.includes('cledisonoutlook') ||
+    clean2.includes('cledsonoutlook') ||
+    clean2.includes('1791633952871') ||
+    clean2 === 'x9ltaz0ramtyopmzehvoytdavx2' ||
+    clean2 === 'x9ltaz0ramtyopmzelhvoytdavx2' ||
+    clean2 === 'usradmcledison';
   if (isAdm1 && isAdm2) return true;
-  const isMichel1 = clean1.includes('michellima') || clean1 === 'tenantdrift01' || clean1 === 'drift01';
-  const isMichel2 = clean2.includes('michellima') || clean2 === 'tenantdrift01' || clean2 === 'drift01';
+  const isMichel1 = isMichelAliasToken(t1);
+  const isMichel2 = isMichelAliasToken(t2);
   if (isMichel1 && isMichel2) return true;
   return false;
 }
@@ -604,6 +733,43 @@ export function isOperatorDeleted(email?: string, id?: string): boolean {
   return false;
 }
 
+const DELETED_ACCOUNTS_STORAGE_KEY = 'driftpark_deleted_accounts_v1';
+
+function getLocalDeletedAccountKeys(): Set<string> {
+  try {
+    const raw = safeGetItem(DELETED_ACCOUNTS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr.map((v) => String(v).toLowerCase().trim()).filter(Boolean) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function addLocalDeletedAccountKeys(keys: string[]) {
+  try {
+    const cur = getLocalDeletedAccountKeys();
+    for (const k of keys) {
+      const clean = String(k || '').toLowerCase().trim();
+      if (clean && clean !== 'tenant_drift_01' && clean !== SUPER_ADMIN_EMAIL) {
+        cur.add(clean);
+      }
+    }
+    safeSetItem(DELETED_ACCOUNTS_STORAGE_KEY, JSON.stringify(Array.from(cur)));
+  } catch {}
+}
+
+function removeLocalDeletedAccountKeys(keys: string[]) {
+  try {
+    const cur = getLocalDeletedAccountKeys();
+    for (const k of keys) {
+      const clean = String(k || '').toLowerCase().trim();
+      if (clean) cur.delete(clean);
+    }
+    safeSetItem(DELETED_ACCOUNTS_STORAGE_KEY, JSON.stringify(Array.from(cur)));
+  } catch {}
+}
+
 /**
  * Mescla de operadores da equipe não-destrutiva, respeitando operadores excluídos.
  */
@@ -658,7 +824,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
 
   const [currentTenantId, setCurrentTenantId] = useState<string>(() => {
     const saved = safeGetItem(STORAGE_KEYS.CURRENT_TENANT);
-    if (saved && (saved.includes('admcledison') || saved.includes('outlook'))) {
+    if (saved && (saved.includes('admcledison') || saved.includes('cledison_outlook') || saved.includes('cledson'))) {
       return 'tenant_adm_cledison_outlook_com';
     }
     return saved || 'tenant_adm_cledison_outlook_com';
@@ -705,8 +871,12 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       clean.includes('admcledison') ||
       clean.includes('admcledson') ||
       clean.includes('clecio') ||
-      clean.includes('outlook') ||
+      clean.includes('cledisonoutlook') ||
+      clean.includes('cledsonoutlook') ||
       clean.includes('1791633952871') ||
+      clean === 'x9ltaz0ramtyopmzehvoytdavx2' ||
+      clean === 'x9ltaz0ramtyopmzelhvoytdavx2' ||
+      clean === 'usradmcledison' ||
       clean === 'tenantadmcledisongmailcom' ||
       clean === 'tenantadmcledisonoutlookcom'
     );
@@ -862,8 +1032,26 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
   });
 
   // UI state
-  const [activeTab, setActiveTab] = useState<'inicio' | 'novo' | 'historico' | 'fila' | 'gestao'>('inicio');
+  const [activeTab, setActiveTab] = useState<'inicio' | 'novo' | 'historico' | 'fila' | 'gestao' | 'master'>('inicio');
   const [prefilledQueueItem, setPrefilledQueueItem] = useState<QueueItem | null>(null);
+  const isSuperAdmin = isSuperAdminEmail(currentUser?.email);
+
+  useEffect(() => {
+    if (!isSuperAdmin && activeTab === 'master') {
+      setActiveTab('inicio');
+    }
+  }, [isSuperAdmin, activeTab]);
+
+  // Super Admin & Billing Notifications state
+  const [accountNotifications, setAccountNotifications] = useState<AccountNotification[]>([]);
+  const [masterBillingConfig, setMasterBillingConfig] = useState<MasterBillingConfig>({
+    pixKey: '',
+    pixReceiverName: 'Michel Lima',
+    defaultMonthlyPrice: 99.9,
+    customReminderNote: '',
+  });
+  const [monitoredAccounts, setMonitoredAccounts] = useState<MonitoredAccountSummary[]>([]);
+  const [loadingMonitoredAccounts, setLoadingMonitoredAccounts] = useState<boolean>(false);
 
   // Status de disponibilidade do Firestore na nuvem
   const [isFirestoreOnline, setIsFirestoreOnline] = useState<boolean>(() => getIsFirestoreAvailable());
@@ -1083,6 +1271,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       const userAdminEmail = (effectiveUser?.adminEmail || '').toLowerCase().trim();
       const isMichel =
         cleanUserEmail === 'michel.lima20000@gmail.com' ||
+        cleanUserEmail === 'michel.lima2000@gmail.com' ||
         cleanUserEmail === 'michellimasilva979@gmail.com' ||
         cleanUserEmail === 'michelsilvallima123@gmail.com' ||
         tenantKey === 'tenant_drift_01';
@@ -1426,9 +1615,19 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           ? fsTenantData.pricing
           : (cloudApiData?.pricing || fsTenantData?.pricing);
 
-      if (fsTenantData || cloudApiData?.pricing) {
+      if (fsTenantData || cloudApiData?.pricing || cloudApiData?.planExpiresAt) {
         tenantExistsInCloudRef.current.add(tenantKey);
         const normalizedPricing = resolvedCloudPricing ? normalizePricingMap(resolvedCloudPricing) : undefined;
+        const resolvedOwnerEmail = fsTenantData?.ownerEmail || cloudApiData?.ownerEmail;
+        const resolvedOwnerName = fsTenantData?.ownerName || cloudApiData?.ownerName;
+        const resolvedExpiresAt = fsUpdatedAt >= apiUpdatedAt
+          ? (fsTenantData?.planExpiresAt || cloudApiData?.planExpiresAt)
+          : (cloudApiData?.planExpiresAt || fsTenantData?.planExpiresAt);
+        const resolvedSuspended = fsUpdatedAt >= apiUpdatedAt
+          ? (fsTenantData?.isSuspended ?? cloudApiData?.isSuspended ?? false)
+          : (cloudApiData?.isSuspended ?? fsTenantData?.isSuspended ?? false);
+        const resolvedActive = !resolvedSuspended && (fsTenantData?.active !== false && cloudApiData?.active !== false);
+
         setAllTenants((prev) => {
           const exists = prev.some((t) => t.id === tenantKey);
           if (exists) {
@@ -1439,6 +1638,14 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
                     name: fsTenantData?.name || cloudApiData?.name || t.name,
                     city: fsTenantData?.city || cloudApiData?.city || t.city,
                     pricing: normalizedPricing || t.pricing,
+                    ownerEmail: resolvedOwnerEmail || t.ownerEmail,
+                    ownerName: resolvedOwnerName || t.ownerName,
+                    active: resolvedActive,
+                    isSuspended: resolvedSuspended,
+                    planExpiresAt: resolvedExpiresAt || t.planExpiresAt,
+                    subscriptionStatus: fsTenantData?.subscriptionStatus || cloudApiData?.subscriptionStatus || t.subscriptionStatus,
+                    lastPaymentAt: fsTenantData?.lastPaymentAt || cloudApiData?.lastPaymentAt || t.lastPaymentAt,
+                    lastPaymentAmount: fsTenantData?.lastPaymentAmount || cloudApiData?.lastPaymentAmount || t.lastPaymentAmount,
                   }
                 : t
             );
@@ -1450,7 +1657,14 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
               name: fsTenantData?.name || cloudApiData?.name || 'DRIFT PARK',
               city: fsTenantData?.city || cloudApiData?.city || 'Pista Principal',
               document: fsTenantData?.document || '00.000.000/0001-00',
-              active: true,
+              active: resolvedActive,
+              isSuspended: resolvedSuspended,
+              ownerEmail: resolvedOwnerEmail,
+              ownerName: resolvedOwnerName,
+              planExpiresAt: resolvedExpiresAt,
+              subscriptionStatus: fsTenantData?.subscriptionStatus || cloudApiData?.subscriptionStatus,
+              lastPaymentAt: fsTenantData?.lastPaymentAt || cloudApiData?.lastPaymentAt,
+              lastPaymentAmount: fsTenantData?.lastPaymentAmount || cloudApiData?.lastPaymentAmount,
               pricing: normalizedPricing || { ...DEFAULT_PRICING },
             },
           ];
@@ -1721,6 +1935,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         const email = (firebaseUser.email || '').toLowerCase().trim();
         const isMichel =
           email === 'michel.lima20000@gmail.com' ||
+          email === 'michel.lima2000@gmail.com' ||
           email === 'michellimasilva979@gmail.com' ||
           email === 'michelsilvallima123@gmail.com';
         const isAdmcledison = isAdmcledisonAccount(email);
@@ -2181,13 +2396,26 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         (docSnap) => {
           if (docSnap.exists()) {
             const d = docSnap.data();
-            if (d && d.pricing) {
+            if (d) {
               tenantExistsInCloudRef.current.add(activeTenantKey);
-              const normalizedPricing = normalizePricingMap(d.pricing);
+              const normalizedPricing = d.pricing ? normalizePricingMap(d.pricing) : undefined;
               setAllTenants((prev) =>
                 prev.map((t) =>
                   t.id === activeTenantKey || t.id === currentTenant.id
-                    ? { ...t, pricing: normalizedPricing }
+                    ? {
+                        ...t,
+                        name: d.name || t.name,
+                        city: d.city || t.city,
+                        pricing: normalizedPricing || t.pricing,
+                        ownerEmail: d.ownerEmail || t.ownerEmail,
+                        ownerName: d.ownerName || t.ownerName,
+                        active: d.active !== undefined ? Boolean(d.active) && !d.isSuspended : t.active,
+                        isSuspended: d.isSuspended !== undefined ? Boolean(d.isSuspended) : t.isSuspended,
+                        planExpiresAt: d.planExpiresAt !== undefined ? Number(d.planExpiresAt) : t.planExpiresAt,
+                        subscriptionStatus: d.subscriptionStatus || t.subscriptionStatus,
+                        lastPaymentAt: d.lastPaymentAt || t.lastPaymentAt,
+                        lastPaymentAmount: d.lastPaymentAmount || t.lastPaymentAmount,
+                      }
                     : t
                 )
               );
@@ -2407,9 +2635,12 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     const generatedTenantId =
-      (trimmedEmail === 'michel.lima20000@gmail.com' || trimmedEmail === 'michelsilvallima123@gmail.com' || trimmedEmail === 'michellimasilva979@gmail.com')
+      (trimmedEmail === 'michel.lima20000@gmail.com' ||
+        trimmedEmail === 'michel.lima2000@gmail.com' ||
+        trimmedEmail === 'michelsilvallima123@gmail.com' ||
+        trimmedEmail === 'michellimasilva979@gmail.com')
         ? 'tenant_drift_01'
-        : (trimmedEmail.includes('admcledison') || trimmedEmail.includes('outlook'))
+        : (trimmedEmail.includes('admcledison') || trimmedEmail.includes('cledison@outlook') || trimmedEmail.includes('cledson'))
         ? 'tenant_adm_cledison_outlook_com'
         : `tenant_${trimmedEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
 
@@ -2425,12 +2656,18 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       savedPassword: effectivePassword,
     };
 
+    const isSuper = isSuperAdminEmail(trimmedEmail);
     const newTenantObj: Tenant = {
       id: generatedTenantId,
       name: 'DRIFT PARK',
       city: 'Pista Principal',
       document: '00.000.000/0001-00',
       active: true,
+      isSuspended: false,
+      ownerEmail: trimmedEmail,
+      ownerName: trimmedName,
+      planExpiresAt: undefined,
+      subscriptionStatus: isSuper ? 'ativa' : 'pendente',
       pricing: { 5: 15, 10: 25, 15: 35, 20: 45, 30: 60 },
     };
 
@@ -2487,6 +2724,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
 
     const isMichel =
       trimmedEmail === 'michel.lima20000@gmail.com' ||
+      trimmedEmail === 'michel.lima2000@gmail.com' ||
       trimmedEmail === 'michellimasilva979@gmail.com' ||
       trimmedEmail === 'michelsilvallima123@gmail.com';
     const isAdmcledison = isAdmcledisonAccount(trimmedEmail);
@@ -2646,6 +2884,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     } catch {}
     safeRemoveItem(STORAGE_KEYS.CURRENT_USER);
     setCurrentUser(null);
+    setActiveTab('inicio');
+    setAccountNotifications([]);
+    setMonitoredAccounts([]);
     setVehiclesState([]);
     setRentalsState([]);
     setQueueState([]);
@@ -3739,7 +3980,14 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       name: currentTenant.name || 'DRIFT PARK',
       city: currentTenant.city || 'Pista Principal',
       document: currentTenant.document || '00.000.000/0001-00',
-      active: true,
+      active: currentTenant.active !== false,
+      ...(currentTenant.isSuspended !== undefined ? { isSuspended: currentTenant.isSuspended } : {}),
+      ...(currentTenant.ownerEmail ? { ownerEmail: currentTenant.ownerEmail } : {}),
+      ...(currentTenant.ownerName ? { ownerName: currentTenant.ownerName } : {}),
+      ...(currentTenant.planExpiresAt ? { planExpiresAt: currentTenant.planExpiresAt } : {}),
+      ...(currentTenant.subscriptionStatus ? { subscriptionStatus: currentTenant.subscriptionStatus } : {}),
+      ...(currentTenant.lastPaymentAt ? { lastPaymentAt: currentTenant.lastPaymentAt } : {}),
+      ...(currentTenant.lastPaymentAmount ? { lastPaymentAmount: currentTenant.lastPaymentAmount } : {}),
       pricing: normalizedPricing,
       updatedAt: Date.now(),
     }).catch(() => {});
@@ -3772,10 +4020,1422 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     playTone('alert');
   };
 
+  // =========================================================================
+  // 8. ADMINISTRADOR SUPREMO & SISTEMA DE NOTIFICAÇÕES DE VENCIMENTO (30d / 5d)
+  // =========================================================================
+  const unreadNotificationsCount = React.useMemo(
+    () => accountNotifications.filter((n) => n && !n.read).length,
+    [accountNotifications]
+  );
+
+  // Carrega configurações de cobrança Pix e avisos do tenant atual + listener em tempo real
+  useEffect(() => {
+    if (!currentUser || !activeTenantKey) return;
+
+    let cancelled = false;
+
+    const loadBillingAndNotices = async () => {
+      try {
+        const [apiNoticesRes, fsMasterCfgDoc] = await Promise.all([
+          fetchTenantNotificationsCloud(activeTenantKey),
+          getDoc(doc(db, 'master_config', 'billing')).catch((err) => {
+            handleFirestoreError(err, OperationType.GET, 'master_config/billing');
+            return null;
+          }),
+        ]);
+
+        if (cancelled) return;
+
+        if (fsMasterCfgDoc && fsMasterCfgDoc.exists && fsMasterCfgDoc.exists()) {
+          const cfg = fsMasterCfgDoc.data() as MasterBillingConfig;
+          setMasterBillingConfig((prev) => ({
+            ...prev,
+            ...cfg,
+            pixReceiverName: cfg.pixReceiverName || prev.pixReceiverName || 'Michel Lima',
+            defaultMonthlyPrice: Number(cfg.defaultMonthlyPrice) || prev.defaultMonthlyPrice || 99.9,
+          }));
+        } else if (apiNoticesRes?.config) {
+          setMasterBillingConfig((prev) => ({ ...prev, ...apiNoticesRes.config }));
+        }
+
+        if (apiNoticesRes?.subscription && !isSuperAdmin) {
+          const sub = apiNoticesRes.subscription;
+          setAllTenants((prev) =>
+            prev.map((t) =>
+              t.id === activeTenantKey
+                ? {
+                    ...t,
+                    active: sub.active,
+                    isSuspended: sub.isSuspended,
+                    planExpiresAt: sub.planExpiresAt || t.planExpiresAt,
+                    subscriptionStatus: (sub.subscriptionStatus as SubscriptionStatus) || t.subscriptionStatus,
+                  }
+                : t
+            )
+          );
+        }
+
+        if (apiNoticesRes?.notifications && apiNoticesRes.notifications.length > 0 && !isSuperAdmin) {
+          setAccountNotifications((prev) => {
+            const map = new Map<string, AccountNotification>();
+            prev.forEach((n) => n && n.id && map.set(n.id, n));
+            apiNoticesRes.notifications.forEach((n) => {
+              if (n && n.id) {
+                const existing = map.get(n.id);
+                map.set(n.id, existing ? { ...n, read: existing.read || n.read } : n);
+              }
+            });
+            return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          });
+        }
+      } catch {}
+    };
+
+    loadBillingAndNotices();
+
+    // Listener em tempo real na coleção notifications filtrada por tenantId
+    let unsubNotif = () => {};
+    if (!isSuperAdmin) {
+      try {
+        const qNotif = query(
+          collection(db, 'notifications'),
+          where('tenantId', '==', activeTenantKey),
+          limit(25)
+        );
+        unsubNotif = onSnapshot(
+          qNotif,
+          (snap) => {
+            const fsList: AccountNotification[] = [];
+            snap.forEach((dSnap) => {
+              const d = dSnap.data();
+              if (d) {
+                fsList.push({
+                  id: dSnap.id || d.id,
+                  tenantId: d.tenantId || activeTenantKey,
+                  recipientEmail: d.recipientEmail,
+                  title: d.title || 'Aviso do Sistema',
+                  message: d.message || '',
+                  type: d.type || 'manual_billing',
+                  daysRemaining: d.daysRemaining,
+                  expiresAt: d.expiresAt,
+                  read: Boolean(d.read),
+                  createdAt: d.createdAt || Date.now(),
+                  createdBy: d.createdBy || 'sistema',
+                });
+              }
+            });
+            if (fsList.length > 0) {
+              setAccountNotifications((prev) => {
+                const map = new Map<string, AccountNotification>();
+                prev.forEach((n) => n && n.id && map.set(n.id, n));
+                fsList.forEach((n) => {
+                  const existing = map.get(n.id);
+                  map.set(n.id, existing ? { ...n, read: existing.read || n.read } : n);
+                });
+                return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+              });
+            }
+          },
+          (err) => {
+            handleFirestoreError(err, OperationType.LIST, 'notifications');
+          }
+        );
+      } catch {}
+    }
+
+    return () => {
+      cancelled = true;
+      unsubNotif();
+    };
+  }, [activeTenantKey, currentUser?.id, isSuperAdmin]);
+
+  // Verificação automática de 30 dias e 5 dias antes do vencimento para a conta atual
+  useEffect(() => {
+    if (!currentUser || isSuperAdmin || !currentTenant?.planExpiresAt) return;
+    const expiresAt = Number(currentTenant.planExpiresAt);
+    if (!expiresAt) return;
+    const daysRemaining = computeDaysRemaining(expiresAt);
+    if (daysRemaining === null || daysRemaining > 30) return;
+
+    const dateStr = new Date(expiresAt).toLocaleDateString('pt-BR');
+    const pixHint = masterBillingConfig.pixKey
+      ? ` Chave Pix: ${masterBillingConfig.pixKey} (${masterBillingConfig.pixReceiverName || 'Michel Lima'}).`
+      : ' Faça o pagamento via Pix e envie ao administrador para renovar por +1 mês.';
+
+    let notifId = '';
+    let type: AccountNotification['type'] = 'warning_30d';
+    let title = '';
+    let message = '';
+
+    if (daysRemaining <= 0) {
+      notifId = `notif_${activeTenantKey}_expired_${expiresAt}`;
+      type = 'expired';
+      title = 'Assinatura Vencida — Renovação Necessária';
+      message = `Sua assinatura do Drift Park venceu em ${dateStr}.${pixHint}`;
+    } else if (daysRemaining <= 5) {
+      notifId = `notif_${activeTenantKey}_5d_${expiresAt}`;
+      type = 'warning_5d';
+      title = `URGENTE: Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer!`;
+      message = `Sua assinatura vence em ${dateStr}. Lembre-se de fazer o pagamento via Pix para continuar com a conta ativa.${pixHint}`;
+    } else {
+      notifId = `notif_${activeTenantKey}_30d_${expiresAt}`;
+      type = 'warning_30d';
+      title = `Aviso de Vencimento: Faltam ${daysRemaining} dias`;
+      message = `Sua conta do Drift Park vence em ${dateStr} (faltam ${daysRemaining} dias). Programe seu pagamento via Pix.${pixHint}`;
+    }
+
+    setAccountNotifications((prev) => {
+      if (prev.some((n) => n.id === notifId)) return prev;
+      const autoNotice: AccountNotification = {
+        id: notifId,
+        tenantId: activeTenantKey,
+        recipientEmail: currentUser.email,
+        title,
+        message,
+        type,
+        daysRemaining,
+        expiresAt,
+        read: false,
+        createdAt: Date.now(),
+        createdBy: 'sistema',
+      };
+      saveDocToCloud('notifications', notifId, autoNotice, false).catch(() => {});
+      return [autoNotice, ...prev];
+    });
+  }, [currentTenant?.planExpiresAt, activeTenantKey, currentUser?.email, isSuperAdmin, masterBillingConfig.pixKey]);
+
+  const markAccountNotificationRead = async (notificationId?: string) => {
+    const targets = notificationId
+      ? accountNotifications.filter((n) => n.id === notificationId)
+      : accountNotifications.filter((n) => !n.read);
+
+    setAccountNotifications((prev) =>
+      prev.map((n) => (!notificationId || n.id === notificationId ? { ...n, read: true } : n))
+    );
+
+    if (activeTenantKey) {
+      markNotificationReadCloud(activeTenantKey, notificationId).catch(() => {});
+    }
+    for (const target of targets) {
+      saveDocToCloud('notifications', target.id, { ...target, read: true }, false).catch(() => {});
+    }
+  };
+
+  const loadMonitoredAccounts = async () => {
+    if (!isSuperAdmin) return;
+    setLoadingMonitoredAccounts(true);
+    try {
+      const [apiRes, snapTenants, snapUsers, snapUsuarios, snapNotifs, snapVehs, snapRentals, snapDeleted, cfgDoc] = await Promise.all([
+        fetchMasterAccountsCloud().catch(() => null),
+        getDocs(query(collection(db, 'tenants'), limit(200))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'tenants');
+          return null;
+        }),
+        getDocs(query(collection(db, 'users'), limit(300))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'users');
+          return null;
+        }),
+        getDocs(query(collection(db, 'usuarios'), limit(200))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), limit(150))).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'notifications');
+          return null;
+        }),
+        getDocs(query(collection(db, 'veiculos'), limit(250))).catch(() => null),
+        getDocs(query(collection(db, 'corridas'), limit(300))).catch(() => null),
+        getDocs(query(collection(db, 'deleted_accounts'), limit(200))).catch(() => null),
+        getDoc(doc(db, 'master_config', 'billing')).catch(() => null),
+      ]);
+
+      if (cfgDoc && cfgDoc.exists && cfgDoc.exists()) {
+        const cfg = cfgDoc.data() as MasterBillingConfig;
+        setMasterBillingConfig((prev) => ({ ...prev, ...cfg }));
+      } else if (apiRes?.config) {
+        setMasterBillingConfig((prev) => ({ ...prev, ...apiRes.config }));
+      }
+
+      // Build deleted tombstones set (local + Firestore)
+      const deletedKeys = getLocalDeletedAccountKeys();
+      snapDeleted?.forEach((dSnap) => {
+        const d = dSnap.data();
+        if (!d) return;
+        const tid = String(d.tenantId || '').toLowerCase().trim();
+        const em = String(d.email || '').toLowerCase().trim();
+        if (tid && tid !== 'tenant_drift_01') deletedKeys.add(tid);
+        if (em && !isSuperAdminEmail(em)) deletedKeys.add(em);
+      });
+
+      const normTenantKey = (rawId: string): string => {
+        if (!rawId) return 'tenant_adm_cledison_outlook_com';
+        if (isAdmcledisonAccount(rawId)) return 'tenant_adm_cledison_outlook_com';
+        if (isMichelAliasToken(rawId)) return 'tenant_drift_01';
+        return rawId;
+      };
+
+      const isTombstoned = (rawId?: string, canonicalId?: string, email?: string): boolean => {
+        const cleanRaw = (rawId || '').toLowerCase().trim();
+        const cleanCanon = (canonicalId || '').toLowerCase().trim();
+        const cleanEmail = (email || '').toLowerCase().trim();
+        if (cleanRaw && cleanRaw !== 'tenant_drift_01' && deletedKeys.has(cleanRaw)) return true;
+        if (
+          cleanCanon &&
+          cleanCanon !== 'tenant_drift_01' &&
+          cleanCanon !== 'tenant_adm_cledison_outlook_com' &&
+          deletedKeys.has(cleanCanon)
+        ) {
+          return true;
+        }
+        if (cleanEmail && !isSuperAdminEmail(cleanEmail) && deletedKeys.has(cleanEmail)) return true;
+        return false;
+      };
+
+      const accountsMap = new Map<string, MonitoredAccountSummary>();
+      const updatedAtMap = new Map<string, number>();
+
+      const addRawTenantId = (acc: MonitoredAccountSummary, rawId?: string) => {
+        if (!rawId) return;
+        const set = new Set(acc.rawTenantIds || []);
+        set.add(rawId);
+        acc.rawTenantIds = Array.from(set);
+      };
+
+      const ensureAccount = (rawTenantId: string): MonitoredAccountSummary => {
+        const key = normTenantKey(rawTenantId);
+        let acc = accountsMap.get(key);
+        if (!acc) {
+          acc = {
+            tenantId: key,
+            parkName: key === 'tenant_adm_cledison_outlook_com' ? 'DRIFT PARK' : key === 'tenant_drift_01' ? 'Drift Park Michel' : 'Drift Park',
+            city: 'Pista Principal',
+            ownerName: key === 'tenant_adm_cledison_outlook_com' ? 'Admcledison' : key === 'tenant_drift_01' ? 'Michel Lima' : '',
+            ownerEmail: key === 'tenant_adm_cledison_outlook_com' ? 'adm_cledison@outlook.com' : key === 'tenant_drift_01' ? SUPER_ADMIN_EMAIL : '',
+            active: true,
+            isSuspended: false,
+            subscriptionStatus: key === 'tenant_drift_01' ? 'ativa' : 'pendente',
+            daysRemaining: null,
+            vehiclesCount: 0,
+            operatorsCount: 0,
+            rentalsCount: 0,
+            activeRentalsCount: 0,
+            operators: [],
+            users: [],
+            notifications: [],
+            rawTenantIds: [rawTenantId],
+          };
+          accountsMap.set(key, acc);
+        }
+        addRawTenantId(acc, rawTenantId);
+        return acc;
+      };
+
+      // 1. Seed from server API accounts
+      if (apiRes?.accounts) {
+        apiRes.accounts.forEach((srvAcc) => {
+          const canon = normTenantKey(srvAcc.tenantId);
+          if (isTombstoned(srvAcc.tenantId, canon, srvAcc.ownerEmail)) return;
+          if (isMockEmail(srvAcc.ownerEmail) || isDeactivatedAccount(srvAcc.ownerEmail)) return;
+
+          const acc = ensureAccount(srvAcc.tenantId);
+          const cleanUsers = (Array.isArray(srvAcc.users) ? srvAcc.users : []).filter((u) => {
+            const em = (u.email || '').toLowerCase().trim();
+            return em && !isMockEmail(em) && !isDeactivatedAccount(em) && !isLegacyAliasEmail(em) && !deletedKeys.has(em) && !isOperatorDeleted(em, u.id);
+          });
+          const cleanOps = (Array.isArray(srvAcc.operators) ? srvAcc.operators : []).filter((u) => {
+            const em = (u.email || '').toLowerCase().trim();
+            return em && !isMockEmail(em) && !isDeactivatedAccount(em) && !isLegacyAliasEmail(em) && !deletedKeys.has(em) && !isOperatorDeleted(em, u.id);
+          });
+
+          Object.assign(acc, {
+            ...acc,
+            ...srvAcc,
+            tenantId: canon,
+            ownerEmail: isLegacyAliasEmail(srvAcc.ownerEmail) ? acc.ownerEmail : (srvAcc.ownerEmail || acc.ownerEmail),
+            operators: cleanOps,
+            operatorsCount: cleanOps.length,
+            users: cleanUsers,
+            notifications: Array.isArray(srvAcc.notifications) ? [...srvAcc.notifications] : [],
+          });
+          addRawTenantId(acc, srvAcc.tenantId);
+          if (srvAcc.lastActivityAt) {
+            updatedAtMap.set(canon, Math.max(updatedAtMap.get(canon) || 0, Number(srvAcc.lastActivityAt)));
+          }
+        });
+      }
+
+      // 2. Merge Firestore tenants
+      if (snapTenants) {
+        snapTenants.forEach((dSnap) => {
+          const d = dSnap.data();
+          if (!d) return;
+          const rawId = dSnap.id || d.id;
+          const rawOwnerEmail = String(d.ownerEmail || '').toLowerCase().trim();
+          const canonKey = isMichelAliasToken(rawOwnerEmail) || isSuperAdminEmail(rawOwnerEmail)
+            ? 'tenant_drift_01'
+            : isAdmcledisonAccount(rawOwnerEmail)
+            ? 'tenant_adm_cledison_outlook_com'
+            : normTenantKey(rawId);
+
+          if (isMockEmail(rawOwnerEmail) || isDeactivatedAccount(rawOwnerEmail)) return;
+          if (isTombstoned(rawId, canonKey, rawOwnerEmail)) return;
+
+          const acc = ensureAccount(rawId);
+          addRawTenantId(acc, rawId);
+          if (d.id) addRawTenantId(acc, String(d.id));
+
+          const prevTs = updatedAtMap.get(canonKey) || 0;
+          const docTs = Number(d.updatedAt || d.lastPaymentAt || 0);
+          const docIsNewerOrFirst = !acc.planExpiresAt || docTs >= prevTs;
+
+          if (d.name && (canonKey !== 'tenant_drift_01' || rawId === 'tenant_drift_01')) acc.parkName = d.name;
+          if (d.city) acc.city = d.city;
+          if (rawOwnerEmail && !isLegacyAliasEmail(rawOwnerEmail)) {
+            if (canonKey === 'tenant_drift_01') {
+              acc.ownerEmail = SUPER_ADMIN_EMAIL;
+            } else {
+              acc.ownerEmail = rawOwnerEmail;
+            }
+          }
+          if (d.ownerName && (!isLegacyAliasEmail(rawOwnerEmail) || !acc.ownerName)) {
+            acc.ownerName = d.ownerName;
+          }
+          if (d.planExpiresAt && docIsNewerOrFirst) {
+            acc.planExpiresAt = Number(d.planExpiresAt);
+          }
+          if (docIsNewerOrFirst) {
+            if (d.isSuspended !== undefined) {
+              acc.isSuspended = Boolean(d.isSuspended);
+              acc.active = !acc.isSuspended;
+            } else if (d.active !== undefined) {
+              acc.active = Boolean(d.active);
+              acc.isSuspended = !acc.active;
+            }
+          }
+          if (d.lastPaymentAt) acc.lastPaymentAt = Math.max(acc.lastPaymentAt || 0, Number(d.lastPaymentAt));
+          if (d.lastPaymentAmount) acc.lastPaymentAmount = Number(d.lastPaymentAmount);
+          if (d.lastPaymentMethod) acc.lastPaymentMethod = d.lastPaymentMethod;
+          if (d.lastValidatedBy) acc.lastValidatedBy = d.lastValidatedBy;
+          if (d.monthlyPrice) acc.monthlyPrice = Number(d.monthlyPrice);
+          if (docTs) {
+            acc.lastActivityAt = Math.max(acc.lastActivityAt || 0, docTs);
+            updatedAtMap.set(canonKey, Math.max(prevTs, docTs));
+          }
+        });
+      }
+
+      // 3. Merge Firestore users / admins / operators (only create account card if user is admin or account already exists)
+      const processUser = (dSnap: any) => {
+        const d = dSnap.data ? dSnap.data() : dSnap;
+        if (!d || !d.email) return;
+        const em = String(d.email).toLowerCase().trim();
+        const docId = String(dSnap.id || d.id || em);
+        if (
+          isMockEmail(em) ||
+          isDeactivatedAccount(em) ||
+          isLegacyAliasEmail(em) ||
+          deletedKeys.has(em) ||
+          isOperatorDeleted(em, docId)
+        ) {
+          return;
+        }
+
+        const rawUserTenant = String(d.tenantId || `tenant_${em.replace(/[^a-zA-Z0-9]/g, '_')}`);
+        const targetTenant =
+          isMichelAliasToken(em) || isSuperAdminEmail(em) || isMichelAliasToken(rawUserTenant)
+            ? 'tenant_drift_01'
+            : isAdmcledisonAccount(em) || isAdmcledisonAccount(d.adminEmail) || isAdmcledisonAccount(rawUserTenant)
+            ? 'tenant_adm_cledison_outlook_com'
+            : normTenantKey(rawUserTenant);
+
+        if (isTombstoned(rawUserTenant, targetTenant, em)) return;
+
+        // Nunca cria conta fantasma a partir de operador órfão sem tenant
+        if (!accountsMap.has(targetTenant) && d.role !== 'admin') {
+          return;
+        }
+
+        const acc = ensureAccount(targetTenant);
+        const userObj: UserProfile = {
+          id: docId,
+          email: em,
+          name: d.name || em.split('@')[0],
+          role: d.role === 'admin' ? 'admin' : 'operador',
+          tenantId: targetTenant,
+          phone: d.phone,
+          createdAt: d.createdAt || Date.now(),
+          adminEmail: d.adminEmail,
+          adminName: d.adminName,
+          createdBy: d.createdBy,
+        };
+
+        acc.users = Array.isArray(acc.users) ? acc.users : [];
+        if (!acc.users.some((u) => u.email.toLowerCase() === em)) {
+          acc.users.push(userObj);
+        }
+
+        if (userObj.role === 'admin') {
+          if (!acc.ownerEmail || isSuperAdminEmail(em)) acc.ownerEmail = em;
+          if (!acc.ownerName) acc.ownerName = userObj.name;
+        } else {
+          if (!acc.operators.some((o) => o.email.toLowerCase() === em)) {
+            acc.operators.push(userObj);
+          }
+        }
+        acc.operatorsCount = acc.operators.length;
+      };
+
+      snapUsers?.forEach(processUser);
+      snapUsuarios?.forEach(processUser);
+
+      // 4. Merge vehicle telemetry counts
+      const vehByTenant = new Map<string, Set<string>>();
+      snapVehs?.forEach((dSnap) => {
+        const d = dSnap.data();
+        if (!d || isMockVehicle(d)) return;
+        const tKey = normTenantKey(d.tenantId || (isAdmcledisonAccount(d.adminEmail) ? 'tenant_adm_cledison_outlook_com' : ''));
+        if (!tKey || !accountsMap.has(tKey)) return;
+        if (!vehByTenant.has(tKey)) vehByTenant.set(tKey, new Set());
+        vehByTenant.get(tKey)!.add(dSnap.id || d.id);
+      });
+      vehByTenant.forEach((set, tKey) => {
+        const acc = accountsMap.get(tKey);
+        if (acc) {
+          acc.vehiclesCount = Math.max(acc.vehiclesCount, set.size);
+        }
+      });
+
+      // 5. Merge rental counts & last activity
+      const rentStats = new Map<string, { total: number; active: number; lastTs: number }>();
+      snapRentals?.forEach((dSnap) => {
+        const d = dSnap.data();
+        if (!d || d.isDeleted || d.isMock || isMockRental(d)) return;
+        const tKey = normTenantKey(d.tenantId || (isAdmcledisonAccount(d.adminEmail) ? 'tenant_adm_cledison_outlook_com' : ''));
+        if (!tKey || !accountsMap.has(tKey)) return;
+        const cur = rentStats.get(tKey) || { total: 0, active: 0, lastTs: 0 };
+        cur.total += 1;
+        if (d.status === 'ativa' || d.status === 'pausada') cur.active += 1;
+        cur.lastTs = Math.max(cur.lastTs, Number(d.createdAt || d.startTime || 0));
+        rentStats.set(tKey, cur);
+      });
+      rentStats.forEach((st, tKey) => {
+        const acc = accountsMap.get(tKey);
+        if (acc) {
+          acc.rentalsCount = Math.max(acc.rentalsCount, st.total);
+          acc.activeRentalsCount = Math.max(acc.activeRentalsCount, st.active);
+          acc.lastActivityAt = Math.max(acc.lastActivityAt || 0, st.lastTs);
+        }
+      });
+
+      // 6. Merge notifications
+      snapNotifs?.forEach((dSnap) => {
+        const d = dSnap.data();
+        if (!d || !d.tenantId) return;
+        const tKey = normTenantKey(d.tenantId);
+        const acc = accountsMap.get(tKey);
+        if (acc) {
+          const notif: AccountNotification = {
+            id: dSnap.id || d.id,
+            tenantId: tKey,
+            recipientEmail: d.recipientEmail,
+            title: d.title || 'Aviso',
+            message: d.message || '',
+            type: d.type || 'manual_billing',
+            daysRemaining: d.daysRemaining,
+            expiresAt: d.expiresAt,
+            read: Boolean(d.read),
+            createdAt: d.createdAt || Date.now(),
+            createdBy: d.createdBy || 'sistema',
+          };
+          if (!acc.notifications.some((n) => n.id === notif.id)) {
+            acc.notifications.push(notif);
+          }
+        }
+      });
+
+      // 7. Deduplicate accounts sharing the exact same ownerEmail & filter empty phantoms
+      const dedupByEmail = new Map<string, MonitoredAccountSummary>();
+      const consolidatedAccounts: MonitoredAccountSummary[] = [];
+
+      const mergeTwoAccounts = (target: MonitoredAccountSummary, source: MonitoredAccountSummary) => {
+        const rawSet = new Set([...(target.rawTenantIds || [target.tenantId]), ...(source.rawTenantIds || [source.tenantId])]);
+        target.rawTenantIds = Array.from(rawSet);
+        target.vehiclesCount = Math.max(target.vehiclesCount || 0, source.vehiclesCount || 0);
+        target.rentalsCount = Math.max(target.rentalsCount || 0, source.rentalsCount || 0);
+        target.activeRentalsCount = Math.max(target.activeRentalsCount || 0, source.activeRentalsCount || 0);
+        target.lastActivityAt = Math.max(target.lastActivityAt || 0, source.lastActivityAt || 0) || undefined;
+        if ((source.lastPaymentAt || 0) > (target.lastPaymentAt || 0)) {
+          target.lastPaymentAt = source.lastPaymentAt;
+          target.lastPaymentAmount = source.lastPaymentAmount;
+          target.planExpiresAt = source.planExpiresAt || target.planExpiresAt;
+        } else if (!target.planExpiresAt && source.planExpiresAt) {
+          target.planExpiresAt = source.planExpiresAt;
+        }
+        const opMap = new Map<string, UserProfile>();
+        [...(target.operators || []), ...(source.operators || [])].forEach((op) => {
+          const em = (op.email || '').toLowerCase().trim();
+          if (em && !isLegacyAliasEmail(em) && !opMap.has(em)) {
+            opMap.set(em, { ...op, tenantId: target.tenantId });
+          }
+        });
+        target.operators = Array.from(opMap.values());
+        target.operatorsCount = target.operators.length;
+
+        const usrMap = new Map<string, UserProfile>();
+        [...(target.users || []), ...(source.users || [])].forEach((u) => {
+          const em = (u.email || '').toLowerCase().trim();
+          if (em && !isLegacyAliasEmail(em) && !usrMap.has(em)) {
+            usrMap.set(em, { ...u, tenantId: target.tenantId });
+          }
+        });
+        target.users = Array.from(usrMap.values());
+
+        const notifMap = new Map<string, AccountNotification>();
+        [...(target.notifications || []), ...(source.notifications || [])].forEach((n) => {
+          if (n.id && !notifMap.has(n.id)) notifMap.set(n.id, n);
+        });
+        target.notifications = Array.from(notifMap.values());
+      };
+
+      const scoreAccount = (a: MonitoredAccountSummary): number => {
+        let score = 0;
+        if (a.tenantId === 'tenant_drift_01' || a.tenantId === 'tenant_adm_cledison_outlook_com') score += 10000;
+        if (a.ownerEmail && a.tenantId === `tenant_${a.ownerEmail.replace(/[^a-zA-Z0-9]/g, '_')}`) score += 500;
+        score += (a.vehiclesCount || 0) * 10 + (a.rentalsCount || 0) + (a.planExpiresAt ? 50 : 0);
+        return score;
+      };
+
+      for (const acc of accountsMap.values()) {
+        const cleanOwner = (acc.ownerEmail || '').toLowerCase().trim();
+        const isProtectedCanonical =
+          acc.tenantId === 'tenant_drift_01' || acc.tenantId === 'tenant_adm_cledison_outlook_com';
+        // Remove phantoms sem dono, sem veículos e sem corridas
+        if (
+          !isProtectedCanonical &&
+          (!cleanOwner || isLegacyAliasEmail(cleanOwner) || isMockEmail(cleanOwner)) &&
+          (acc.vehiclesCount || 0) === 0 &&
+          (acc.rentalsCount || 0) === 0 &&
+          (acc.users?.length || 0) === 0
+        ) {
+          continue;
+        }
+        if (!cleanOwner) {
+          consolidatedAccounts.push(acc);
+          continue;
+        }
+        const existing = dedupByEmail.get(cleanOwner);
+        if (!existing) {
+          dedupByEmail.set(cleanOwner, acc);
+          consolidatedAccounts.push(acc);
+        } else {
+          if (scoreAccount(acc) > scoreAccount(existing)) {
+            mergeTwoAccounts(acc, existing);
+            const idx = consolidatedAccounts.indexOf(existing);
+            if (idx >= 0) consolidatedAccounts[idx] = acc;
+            dedupByEmail.set(cleanOwner, acc);
+          } else {
+            mergeTwoAccounts(existing, acc);
+          }
+        }
+      }
+
+      // 8. Recalculate daysRemaining & status cleanly
+      const finalList = consolidatedAccounts
+        .map((acc) => {
+          const accIsMaster = isSuperAdminEmail(acc.ownerEmail) || acc.tenantId === 'tenant_drift_01';
+          const daysRemaining = accIsMaster ? null : computeDaysRemaining(acc.planExpiresAt);
+          const subscriptionStatus: SubscriptionStatus = accIsMaster
+            ? 'ativa'
+            : computeSubscriptionStatus({
+                active: acc.active,
+                isSuspended: acc.isSuspended,
+                planExpiresAt: acc.planExpiresAt,
+              });
+          acc.notifications.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+          const userDedup = new Map<string, UserProfile>();
+          (Array.isArray(acc.users) ? acc.users : []).forEach((u) => {
+            const em = (u.email || '').toLowerCase().trim();
+            if (!em || isMockEmail(em) || isDeactivatedAccount(em) || isLegacyAliasEmail(em) || deletedKeys.has(em) || isOperatorDeleted(em, u.id)) {
+              return;
+            }
+            const cur = userDedup.get(em);
+            if (!cur || (u.role === 'admin' && cur.role !== 'admin')) {
+              userDedup.set(em, { ...u, email: em, tenantId: acc.tenantId });
+            }
+          });
+          if (acc.ownerEmail && !isLegacyAliasEmail(acc.ownerEmail) && !deletedKeys.has(acc.ownerEmail.toLowerCase())) {
+            const ownerEm = acc.ownerEmail.toLowerCase().trim();
+            if (!userDedup.has(ownerEm)) {
+              userDedup.set(ownerEm, {
+                id: `usr_${acc.tenantId}`,
+                email: ownerEm,
+                name: acc.ownerName || acc.parkName || 'Administrador',
+                role: 'admin',
+                tenantId: acc.tenantId,
+                createdAt: acc.lastActivityAt || Date.now(),
+              });
+            }
+          }
+          acc.operators.forEach((op) => {
+            const em = (op.email || '').toLowerCase().trim();
+            if (em && !isLegacyAliasEmail(em) && !deletedKeys.has(em) && !isOperatorDeleted(em, op.id) && !userDedup.has(em)) {
+              userDedup.set(em, { ...op, email: em, tenantId: acc.tenantId });
+            }
+          });
+
+          const finalOperators = Array.from(userDedup.values()).filter((u) => u.role !== 'admin');
+
+          return {
+            ...acc,
+            operators: finalOperators,
+            operatorsCount: finalOperators.length,
+            users: Array.from(userDedup.values()),
+            daysRemaining,
+            subscriptionStatus,
+          };
+        })
+        .sort((a, b) => {
+          const aIsMaster = isSuperAdminEmail(a.ownerEmail);
+          const bIsMaster = isSuperAdminEmail(b.ownerEmail);
+          if (aIsMaster && !bIsMaster) return 1;
+          if (!aIsMaster && bIsMaster) return -1;
+          return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+        });
+
+      setMonitoredAccounts(finalList);
+    } catch (err) {
+      console.warn('Aviso ao carregar contas monitoradas:', err);
+    } finally {
+      setLoadingMonitoredAccounts(false);
+    }
+  };
+
+  // Preload monitored accounts when Super Admin logs in
+  useEffect(() => {
+    if (isSuperAdmin && currentUser) {
+      loadMonitoredAccounts();
+    }
+  }, [isSuperAdmin, currentUser?.id]);
+
+  const validateAccountSubscription = async (
+    tenantId: string,
+    options: {
+      monthsToAdd?: number;
+      paymentDate?: number;
+      customExpiresAt?: number;
+      amount?: number;
+      suspend?: boolean;
+      notes?: string;
+      ownerEmail?: string;
+      ownerName?: string;
+      parkName?: string;
+    }
+  ): Promise<boolean> => {
+    if (!isSuperAdmin || !currentUser?.email) return false;
+    const now = Date.now();
+    const existingAcc = monitoredAccounts.find(
+      (a) => a.tenantId === tenantId || isSameTenantId(a.tenantId, tenantId)
+    );
+    const hasValidPaymentDate =
+      options.paymentDate !== undefined && Number.isFinite(options.paymentDate) && options.paymentDate > 0;
+    const effectivePaymentAt = hasValidPaymentDate ? Number(options.paymentDate) : now;
+
+    let nextExpiresAt = existingAcc?.planExpiresAt;
+    if (options.customExpiresAt && Number.isFinite(options.customExpiresAt)) {
+      nextExpiresAt = options.customExpiresAt;
+    } else if (hasValidPaymentDate && (options.monthsToAdd || 1) > 0) {
+      nextExpiresAt = addMonthsToTimestamp(effectivePaymentAt, options.monthsToAdd || 1);
+    } else if (options.monthsToAdd && options.monthsToAdd > 0) {
+      const base = existingAcc?.planExpiresAt && existingAcc.planExpiresAt > now
+        ? existingAcc.planExpiresAt
+        : now;
+      nextExpiresAt = addMonthsToTimestamp(base, options.monthsToAdd);
+    }
+
+    const nextSuspended = typeof options.suspend === 'boolean' ? options.suspend : false;
+    const nextActive = !nextSuspended;
+    const nextStatus = computeSubscriptionStatus({
+      active: nextActive,
+      isSuspended: nextSuspended,
+      planExpiresAt: nextExpiresAt,
+    });
+
+    const resolvedOwnerEmail = (options.ownerEmail || existingAcc?.ownerEmail || '').toLowerCase().trim();
+    const tenantUpdate: Record<string, any> = {
+      id: tenantId,
+      name: options.parkName || existingAcc?.parkName || 'DRIFT PARK',
+      city: existingAcc?.city || 'Pista Principal',
+      active: nextActive,
+      isSuspended: nextSuspended,
+      subscriptionStatus: nextStatus,
+      updatedAt: now,
+    };
+    if (resolvedOwnerEmail) tenantUpdate.ownerEmail = resolvedOwnerEmail;
+    if (options.ownerName || existingAcc?.ownerName) tenantUpdate.ownerName = options.ownerName || existingAcc?.ownerName;
+    if (nextExpiresAt) tenantUpdate.planExpiresAt = nextExpiresAt;
+    if ((options.monthsToAdd && options.monthsToAdd > 0) || hasValidPaymentDate || (options.customExpiresAt && !nextSuspended)) {
+      tenantUpdate.lastPaymentAt = effectivePaymentAt;
+      tenantUpdate.lastPaymentMethod = 'PIX';
+      tenantUpdate.lastValidatedBy = currentUser.email;
+      if (options.amount !== undefined && options.amount > 0) {
+        tenantUpdate.lastPaymentAmount = options.amount;
+      }
+    }
+
+    // Clear any tombstone if reactivating/validating this account
+    removeLocalDeletedAccountKeys([tenantId, resolvedOwnerEmail]);
+    deleteDocToCloud('deleted_accounts', `del_${tenantId}`).catch(() => {});
+    if (resolvedOwnerEmail) {
+      deleteDocToCloud('deleted_accounts', `del_${resolvedOwnerEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`).catch(() => {});
+    }
+
+    // 1. Grava no Firestore
+    await saveDocToCloud('tenants', tenantId, tenantUpdate, true).catch(() => false);
+
+    // Se houve ativação / renovação, grava notificação de confirmação no Firestore
+    if ((options.monthsToAdd && options.monthsToAdd > 0) || (options.customExpiresAt && !nextSuspended)) {
+      const expStr = nextExpiresAt ? new Date(nextExpiresAt).toLocaleDateString('pt-BR') : '';
+      const notifId = `notif_pix_${tenantId}_${now}`;
+      const confirmNotice: AccountNotification = {
+        id: notifId,
+        tenantId,
+        recipientEmail: tenantUpdate.ownerEmail,
+        title: options.monthsToAdd
+          ? `Pagamento Pix Validado (+${options.monthsToAdd} mês${options.monthsToAdd > 1 ? 'es' : ''})`
+          : 'Assinatura Atualizada',
+        message: options.notes
+          ? `${options.notes}${expStr ? ` Nova validade: ${expStr}.` : ''}`
+          : `Seu acesso ao Drift Park foi validado via Pix pelo Administrador Supremo.${expStr ? ` Nova data de vencimento: ${expStr}.` : ''}`,
+        type: 'payment_confirmed',
+        daysRemaining: computeDaysRemaining(nextExpiresAt) ?? undefined,
+        expiresAt: nextExpiresAt,
+        read: false,
+        createdAt: now,
+        createdBy: currentUser.email,
+      };
+      await saveDocToCloud('notifications', notifId, confirmNotice, true).catch(() => false);
+    }
+
+    // 2. Grava na API Cloud do servidor
+    const srvAcc = await validateTenantAccountCloud(tenantId, currentUser.email, options).catch(() => null);
+
+    // 3. Atualiza lista local imediatamente preservando contagens e usuários existentes
+    setMonitoredAccounts((prev) =>
+      prev.map((acc) => {
+        if (acc.tenantId !== tenantId && !isSameTenantId(acc.tenantId, tenantId)) return acc;
+        if (srvAcc) {
+          return {
+            ...acc,
+            ...srvAcc,
+            tenantId: acc.tenantId,
+            active: nextActive,
+            isSuspended: nextSuspended,
+            planExpiresAt: nextExpiresAt || srvAcc.planExpiresAt,
+            daysRemaining: computeDaysRemaining(nextExpiresAt || srvAcc.planExpiresAt),
+            subscriptionStatus: nextStatus,
+            lastPaymentAt: tenantUpdate.lastPaymentAt || srvAcc.lastPaymentAt || acc.lastPaymentAt,
+            lastPaymentAmount: tenantUpdate.lastPaymentAmount || srvAcc.lastPaymentAmount || acc.lastPaymentAmount,
+            vehiclesCount: Math.max(acc.vehiclesCount || 0, srvAcc.vehiclesCount || 0),
+            rentalsCount: Math.max(acc.rentalsCount || 0, srvAcc.rentalsCount || 0),
+            activeRentalsCount: Math.max(acc.activeRentalsCount || 0, srvAcc.activeRentalsCount || 0),
+            operators: acc.operators.length >= (srvAcc.operators?.length || 0) ? acc.operators : srvAcc.operators,
+            operatorsCount: Math.max(acc.operatorsCount || 0, srvAcc.operatorsCount || 0),
+            users: (acc.users?.length || 0) >= (srvAcc.users?.length || 0) ? acc.users : srvAcc.users,
+          };
+        }
+        return {
+          ...acc,
+          active: nextActive,
+          isSuspended: nextSuspended,
+          planExpiresAt: nextExpiresAt,
+          daysRemaining: computeDaysRemaining(nextExpiresAt),
+          subscriptionStatus: nextStatus,
+          lastPaymentAt: tenantUpdate.lastPaymentAt || acc.lastPaymentAt,
+          lastPaymentAmount: tenantUpdate.lastPaymentAmount || acc.lastPaymentAmount,
+          lastPaymentMethod: tenantUpdate.lastPaymentMethod || acc.lastPaymentMethod,
+          lastValidatedBy: tenantUpdate.lastValidatedBy || acc.lastValidatedBy,
+          lastActivityAt: now,
+        };
+      })
+    );
+
+    flushPendingWrites().catch(() => {});
+    playTone('start');
+    return true;
+  };
+
+  const sendBillingNotification = async (
+    tenantId: string,
+    payload: {
+      type: AccountNotification['type'];
+      title: string;
+      message: string;
+      recipientEmail?: string;
+      daysRemaining?: number;
+      expiresAt?: number;
+    }
+  ): Promise<boolean> => {
+    if (!isSuperAdmin || !currentUser?.email) return false;
+    const now = Date.now();
+    const notifId = `notif_${tenantId}_${now}_${Math.random().toString(36).slice(2, 6)}`;
+    const notif: AccountNotification = {
+      id: notifId,
+      tenantId,
+      recipientEmail: payload.recipientEmail,
+      title: payload.title.trim(),
+      message: payload.message.trim(),
+      type: payload.type,
+      daysRemaining: payload.daysRemaining,
+      expiresAt: payload.expiresAt,
+      read: false,
+      createdAt: now,
+      createdBy: currentUser.email,
+    };
+
+    await saveDocToCloud('notifications', notifId, notif, true).catch(() => false);
+    await sendTenantNotificationCloud(tenantId, currentUser.email, payload).catch(() => null);
+
+    setMonitoredAccounts((prev) =>
+      prev.map((acc) =>
+        acc.tenantId === tenantId || isSameTenantId(acc.tenantId, tenantId)
+          ? { ...acc, notifications: [notif, ...acc.notifications] }
+          : acc
+      )
+    );
+
+    playTone('click');
+    return true;
+  };
+
+  const runExpirationWarningsSweep = async (): Promise<number> => {
+    if (!isSuperAdmin) return 0;
+    let count = await checkAllExpirationsCloud(currentUser?.email).catch(() => 0);
+    const pixHint = masterBillingConfig.pixKey
+      ? ` Chave Pix: ${masterBillingConfig.pixKey} (${masterBillingConfig.pixReceiverName || 'Michel Lima'}).`
+      : ' Realize o pagamento via Pix e envie ao administrador para ativar.';
+
+    for (const acc of monitoredAccounts) {
+      if (isSuperAdminEmail(acc.ownerEmail) || !acc.planExpiresAt) continue;
+      const days = computeDaysRemaining(acc.planExpiresAt);
+      if (days === null || days > 30) continue;
+      const dateStr = new Date(acc.planExpiresAt).toLocaleDateString('pt-BR');
+
+      let type: AccountNotification['type'] = 'warning_30d';
+      let idSuffix = '30d';
+      let title = `Aviso de Vencimento: Faltam ${days} dias`;
+      let message = `Sua assinatura do Drift Park vence em ${dateStr} (faltam ${days} dias). Programe o pagamento via Pix para manter sua conta ativa.${pixHint}`;
+
+      if (days <= 0) {
+        type = 'expired';
+        idSuffix = 'expired';
+        title = 'Assinatura Vencida — Renovação Necessária';
+        message = `Sua assinatura venceu em ${dateStr}.${pixHint} Após o Pix, sua conta será reativada por +1 mês.`;
+      } else if (days <= 5) {
+        type = 'warning_5d';
+        idSuffix = '5d';
+        title = `URGENTE: Faltam ${days} dia${days === 1 ? '' : 's'} para vencer!`;
+        message = `Sua conta vence em ${dateStr} (faltam apenas ${days} dia${days === 1 ? '' : 's'}). Lembre-se de fazer o pagamento via Pix para ativar mais 1 mês.${pixHint}`;
+      }
+
+      const deterministicId = `notif_${acc.tenantId}_${idSuffix}_${acc.planExpiresAt}`;
+      if (!acc.notifications.some((n) => n.id === deterministicId)) {
+        const notif: AccountNotification = {
+          id: deterministicId,
+          tenantId: acc.tenantId,
+          recipientEmail: acc.ownerEmail,
+          title,
+          message,
+          type,
+          daysRemaining: days,
+          expiresAt: acc.planExpiresAt,
+          read: false,
+          createdAt: Date.now(),
+          createdBy: currentUser?.email || 'sistema',
+        };
+        await saveDocToCloud('notifications', deterministicId, notif, true).catch(() => false);
+        await sendTenantNotificationCloud(acc.tenantId, currentUser?.email || SUPER_ADMIN_EMAIL, {
+          title,
+          message,
+          type,
+          recipientEmail: acc.ownerEmail,
+          daysRemaining: days,
+          expiresAt: acc.planExpiresAt,
+        }).catch(() => null);
+        count += 1;
+      }
+    }
+
+    await loadMonitoredAccounts();
+    playTone('start');
+    return count;
+  };
+
+  const saveMasterBillingConfig = async (config: Partial<MasterBillingConfig>): Promise<boolean> => {
+    if (!isSuperAdmin || !currentUser?.email) return false;
+    const next: MasterBillingConfig = {
+      pixKey: config.pixKey !== undefined ? config.pixKey.trim() : masterBillingConfig.pixKey,
+      pixReceiverName: config.pixReceiverName !== undefined ? (config.pixReceiverName.trim() || 'Michel Lima') : masterBillingConfig.pixReceiverName,
+      defaultMonthlyPrice: config.defaultMonthlyPrice !== undefined && Number(config.defaultMonthlyPrice) > 0
+        ? Number(config.defaultMonthlyPrice)
+        : masterBillingConfig.defaultMonthlyPrice,
+      customReminderNote: config.customReminderNote !== undefined ? config.customReminderNote.trim() : masterBillingConfig.customReminderNote,
+      updatedAt: Date.now(),
+    };
+    setMasterBillingConfig(next);
+    await saveDocToCloud('master_config', 'billing', next, true).catch(() => false);
+    await saveMasterBillingConfigCloud(currentUser.email, next).catch(() => null);
+    playTone('click');
+    return true;
+  };
+
+  const deleteAccountAsSuperAdmin = async (tenantId: string): Promise<boolean> => {
+    if (!isSuperAdmin || !currentUser?.email || !tenantId) return false;
+    // Somente a conta canônica tenant_drift_01 é protegida — duplicatas podem ser excluídas livremente
+    if (tenantId === 'tenant_drift_01') {
+      return false;
+    }
+
+    const targetAcc = monitoredAccounts.find(
+      (a) => a.tenantId === tenantId || (a.rawTenantIds && a.rawTenantIds.includes(tenantId))
+    );
+
+    const candidateTenantIds = new Set<string>([tenantId, ...(targetAcc?.rawTenantIds || [])]);
+    candidateTenantIds.delete('tenant_drift_01');
+
+    const candidateEmails = new Set<string>();
+    const rawOwner = (targetAcc?.ownerEmail || '').toLowerCase().trim();
+    if (rawOwner && !isSuperAdminEmail(rawOwner)) {
+      candidateEmails.add(rawOwner);
+    }
+    if (targetAcc && targetAcc.tenantId !== 'tenant_drift_01') {
+      (targetAcc.users || []).forEach((u) => {
+        const em = (u.email || '').toLowerCase().trim();
+        if (em && !isSuperAdminEmail(em)) candidateEmails.add(em);
+      });
+    }
+
+    try {
+      // 1. Cancel pending batch writes and record permanent tombstones
+      const tombstoneKeys = [
+        ...Array.from(candidateTenantIds),
+        ...Array.from(candidateEmails),
+      ];
+      addLocalDeletedAccountKeys(tombstoneKeys);
+      for (const cid of candidateTenantIds) {
+        cancelPendingWritesFor('tenants', cid);
+        await saveDocToCloud(
+          'deleted_accounts',
+          `del_${cid.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+          {
+            id: `del_${cid.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            tenantId: cid,
+            email: rawOwner || undefined,
+            deletedBy: currentUser.email,
+            deletedAt: Date.now(),
+          },
+          true
+        ).catch(() => false);
+      }
+      for (const em of candidateEmails) {
+        cancelPendingWritesFor('users', em);
+        cancelPendingWritesFor('usuarios', em);
+        await saveDocToCloud(
+          'deleted_accounts',
+          `del_${em.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+          {
+            id: `del_${em.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            email: em,
+            deletedBy: currentUser.email,
+            deletedAt: Date.now(),
+          },
+          true
+        ).catch(() => false);
+      }
+
+      // 2. Delete direct docs + scan collections in Firestore to remove aliases/mismatched tenantIds
+      const deletePromises: Promise<any>[] = [];
+      for (const cid of candidateTenantIds) {
+        deletePromises.push(
+          deleteDoc(doc(db, 'tenants', cid)).catch((err) => {
+            handleFirestoreError(err, OperationType.DELETE, `tenants/${cid}`);
+          })
+        );
+      }
+      for (const em of candidateEmails) {
+        const sanitized = em.replace(/[^a-zA-Z0-9]/g, '_');
+        deletePromises.push(deleteDoc(doc(db, 'users', em)).catch(() => {}));
+        deletePromises.push(deleteDoc(doc(db, 'usuarios', em)).catch(() => {}));
+        deletePromises.push(deleteDoc(doc(db, 'users', sanitized)).catch(() => {}));
+        deletePromises.push(deleteDoc(doc(db, 'usuarios', sanitized)).catch(() => {}));
+      }
+
+      const [tenantsSnap, usersSnap, usuariosSnap, notifsSnap, vehsSnap, rentalsSnap, filaSnap] = await Promise.all([
+        getDocs(query(collection(db, 'tenants'), limit(200))).catch(() => null),
+        getDocs(query(collection(db, 'users'), limit(300))).catch(() => null),
+        getDocs(query(collection(db, 'usuarios'), limit(200))).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), limit(200))).catch(() => null),
+        getDocs(query(collection(db, 'veiculos'), limit(250))).catch(() => null),
+        getDocs(query(collection(db, 'corridas'), limit(300))).catch(() => null),
+        getDocs(query(collection(db, 'fila'), limit(150))).catch(() => null),
+      ]);
+
+      tenantsSnap?.forEach((dSnap) => {
+        if (dSnap.id === 'tenant_drift_01') return;
+        const d = dSnap.data();
+        const dOwner = String(d?.ownerEmail || '').toLowerCase().trim();
+        const dId = String(d?.id || '');
+        if (
+          candidateTenantIds.has(dSnap.id) ||
+          (dId && candidateTenantIds.has(dId)) ||
+          (dOwner && candidateEmails.has(dOwner))
+        ) {
+          cancelPendingWritesFor('tenants', dSnap.id);
+          deletePromises.push(deleteDoc(doc(db, 'tenants', dSnap.id)).catch(() => {}));
+        }
+      });
+
+      const scanAndDeleteUserColl = (snap: any, collName: 'users' | 'usuarios') => {
+        snap?.forEach((dSnap: any) => {
+          const d = dSnap.data();
+          const uEmail = String(d?.email || '').toLowerCase().trim();
+          const uTenant = String(d?.tenantId || '');
+          const uAdmin = String(d?.adminEmail || '').toLowerCase().trim();
+          if (isSuperAdminEmail(uEmail)) return;
+          if (
+            candidateTenantIds.has(uTenant) ||
+            (uEmail && candidateEmails.has(uEmail)) ||
+            (uAdmin && candidateEmails.has(uAdmin)) ||
+            candidateEmails.has(dSnap.id.toLowerCase())
+          ) {
+            cancelPendingWritesFor(collName, dSnap.id);
+            if (uEmail) markOperatorDeleted(uEmail);
+            deletePromises.push(deleteDoc(doc(db, collName, dSnap.id)).catch(() => {}));
+          }
+        });
+      };
+      scanAndDeleteUserColl(usersSnap, 'users');
+      scanAndDeleteUserColl(usuariosSnap, 'usuarios');
+
+      const scanAndDeleteTenantScoped = (snap: any, collName: string) => {
+        snap?.forEach((dSnap: any) => {
+          const d = dSnap.data();
+          const itemTid = String(d?.tenantId || '');
+          const itemAdmin = String(d?.adminEmail || d?.recipientEmail || '').toLowerCase().trim();
+          if (
+            (itemTid && candidateTenantIds.has(itemTid)) ||
+            (itemAdmin && candidateEmails.has(itemAdmin))
+          ) {
+            cancelPendingWritesFor(collName, dSnap.id);
+            deletePromises.push(deleteDoc(doc(db, collName, dSnap.id)).catch(() => {}));
+          }
+        });
+      };
+      scanAndDeleteTenantScoped(notifsSnap, 'notifications');
+      scanAndDeleteTenantScoped(vehsSnap, 'veiculos');
+      scanAndDeleteTenantScoped(rentalsSnap, 'corridas');
+      scanAndDeleteTenantScoped(filaSnap, 'fila');
+
+      await Promise.all(deletePromises);
+
+      // 3. Remove from server cloud store
+      await deleteTenantAccountCloud(tenantId, currentUser.email, {
+        rawTenantIds: Array.from(candidateTenantIds),
+        ownerEmail: rawOwner || undefined,
+      }).catch(() => false);
+
+      // 4. Update local state & localStorage immediately
+      setMonitoredAccounts((prev) =>
+        prev.filter((a) => a.tenantId !== tenantId && !candidateTenantIds.has(a.tenantId))
+      );
+      setAllTenants((prev) => {
+        const next = prev.filter((t) => !candidateTenantIds.has(t.id));
+        safeSetItem(STORAGE_KEYS.TENANTS, JSON.stringify(next));
+        return next;
+      });
+      setUsers((prev) =>
+        prev.filter((u) => {
+          const em = (u.email || '').toLowerCase().trim();
+          return !candidateTenantIds.has(u.tenantId) && !candidateEmails.has(em);
+        })
+      );
+      flushPendingWrites().catch(() => {});
+      playTone('click');
+      return true;
+    } catch (err) {
+      console.warn('Erro ao excluir conta pelo Administrador Supremo:', err);
+      return false;
+    }
+  };
+
+  const deleteUserAsSuperAdmin = async (
+    tenantId: string,
+    userId: string,
+    userEmail: string
+  ): Promise<boolean> => {
+    if (!isSuperAdmin || !currentUser?.email) return false;
+    const cleanEmail = (userEmail || '').toLowerCase().trim();
+    const cleanId = (userId || '').trim();
+    if (!cleanEmail && !cleanId) return false;
+    if (cleanEmail === SUPER_ADMIN_EMAIL) return false;
+
+    try {
+      if (cleanEmail) {
+        markOperatorDeleted(cleanEmail);
+        if (!isSuperAdminEmail(cleanEmail)) {
+          addLocalDeletedAccountKeys([cleanEmail]);
+          await saveDocToCloud(
+            'deleted_accounts',
+            `del_usr_${cleanEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+            {
+              id: `del_usr_${cleanEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+              email: cleanEmail,
+              deletedBy: currentUser.email,
+              deletedAt: Date.now(),
+            },
+            true
+          ).catch(() => false);
+        }
+      }
+      if (cleanId) markOperatorDeleted(cleanId);
+
+      const deleteOps: Promise<any>[] = [];
+      const docIds = new Set<string>(
+        [cleanId, cleanEmail, cleanEmail.replace(/[^a-zA-Z0-9]/g, '_')].filter(Boolean)
+      );
+      for (const did of docIds) {
+        cancelPendingWritesFor('users', did);
+        cancelPendingWritesFor('usuarios', did);
+        deleteOps.push(deleteDoc(doc(db, 'users', did)).catch(() => {}));
+        deleteOps.push(deleteDoc(doc(db, 'usuarios', did)).catch(() => {}));
+      }
+
+      const [usersSnap, usuariosSnap] = await Promise.all([
+        getDocs(query(collection(db, 'users'), limit(300))).catch(() => null),
+        getDocs(query(collection(db, 'usuarios'), limit(200))).catch(() => null),
+      ]);
+      const removeMatches = (snap: any, collName: 'users' | 'usuarios') => {
+        snap?.forEach((dSnap: any) => {
+          const d = dSnap.data();
+          const uEmail = String(d?.email || '').toLowerCase().trim();
+          const uId = String(d?.id || dSnap.id || '').trim();
+          if (
+            (cleanEmail && uEmail === cleanEmail) ||
+            (cleanId && uId === cleanId) ||
+            (cleanEmail && dSnap.id.toLowerCase().trim() === cleanEmail)
+          ) {
+            cancelPendingWritesFor(collName, dSnap.id);
+            deleteOps.push(deleteDoc(doc(db, collName, dSnap.id)).catch(() => {}));
+          }
+        });
+      };
+      removeMatches(usersSnap, 'users');
+      removeMatches(usuariosSnap, 'usuarios');
+
+      await Promise.all(deleteOps);
+
+      await deleteMasterUserCloud(tenantId, currentUser.email, cleanId, cleanEmail).catch(() => false);
+
+      setMonitoredAccounts((prev) =>
+        prev.map((acc) => {
+          if (acc.tenantId !== tenantId && !acc.rawTenantIds?.includes(tenantId)) return acc;
+          const nextUsers = (acc.users || []).filter(
+            (u) => (u.email || '').toLowerCase().trim() !== cleanEmail && u.id !== cleanId
+          );
+          const nextOps = acc.operators.filter(
+            (o) => (o.email || '').toLowerCase().trim() !== cleanEmail && o.id !== cleanId
+          );
+          return {
+            ...acc,
+            users: nextUsers,
+            operators: nextOps,
+            operatorsCount: nextOps.length,
+          };
+        })
+      );
+
+      setUsers((prev) =>
+        prev.filter((u) => (u.email || '').toLowerCase().trim() !== cleanEmail && u.id !== cleanId)
+      );
+
+      flushPendingWrites().catch(() => {});
+      playTone('click');
+      return true;
+    } catch (err) {
+      console.warn('Erro ao excluir usuário pelo Administrador Supremo:', err);
+      return false;
+    }
+  };
+
+  const cleanupDuplicateAccountsAsSuperAdmin = async (): Promise<{
+    removedTenants: number;
+    removedUsers: number;
+  }> => {
+    if (!isSuperAdmin || !currentUser?.email) {
+      return { removedTenants: 0, removedUsers: 0 };
+    }
+
+    let removedTenants = 0;
+    let removedUsers = 0;
+
+    try {
+      const [tenantsSnap, usersSnap, usuariosSnap, deletedSnap] = await Promise.all([
+        getDocs(query(collection(db, 'tenants'), limit(250))).catch(() => null),
+        getDocs(query(collection(db, 'users'), limit(350))).catch(() => null),
+        getDocs(query(collection(db, 'usuarios'), limit(250))).catch(() => null),
+        getDocs(query(collection(db, 'deleted_accounts'), limit(200))).catch(() => null),
+      ]);
+
+      const deletedKeys = getLocalDeletedAccountKeys();
+      deletedSnap?.forEach((dSnap) => {
+        const d = dSnap.data();
+        if (d?.tenantId && d.tenantId !== 'tenant_drift_01') deletedKeys.add(String(d.tenantId).toLowerCase());
+        if (d?.email && !isSuperAdminEmail(d.email)) deletedKeys.add(String(d.email).toLowerCase().trim());
+      });
+
+      const deleteOps: Promise<any>[] = [];
+      const removedTenantIds: string[] = [];
+
+      // 1. Clean duplicate / alias / phantom tenant documents
+      const keptByEmail = new Map<string, { id: string; score: number }>();
+      const tenantDocs: Array<{ id: string; data: any }> = [];
+      tenantsSnap?.forEach((dSnap) => {
+        tenantDocs.push({ id: dSnap.id, data: dSnap.data() || {} });
+      });
+
+      for (const td of tenantDocs) {
+        const id = td.id;
+        const d = td.data;
+        const ownerEm = String(d.ownerEmail || '').toLowerCase().trim();
+
+        const isCanonical =
+          id === 'tenant_drift_01' || id === 'tenant_adm_cledison_outlook_com';
+
+        if (isCanonical) {
+          if (ownerEm) keptByEmail.set(ownerEm, { id, score: 10000 });
+          continue;
+        }
+
+        const isDuplicateMichel =
+          isMichelAliasToken(id) || isMichelAliasToken(ownerEm) || isSuperAdminEmail(ownerEm);
+        const isDuplicateCledson = isAdmcledisonAccount(id) || isAdmcledisonAccount(ownerEm);
+        const isTombstoneMatch =
+          deletedKeys.has(id.toLowerCase()) ||
+          (ownerEm && !isSuperAdminEmail(ownerEm) && deletedKeys.has(ownerEm));
+        const isAliasOrMock =
+          isLegacyAliasEmail(ownerEm) || isDeactivatedAccount(ownerEm) || isMockEmail(ownerEm);
+
+        if (isDuplicateMichel || isDuplicateCledson || isTombstoneMatch || isAliasOrMock) {
+          cancelPendingWritesFor('tenants', id);
+          deleteOps.push(deleteDoc(doc(db, 'tenants', id)).catch(() => {}));
+          removedTenantIds.push(id);
+          removedTenants += 1;
+          continue;
+        }
+
+        if (ownerEm) {
+          const score =
+            (id === `tenant_${ownerEm.replace(/[^a-zA-Z0-9]/g, '_')}` ? 500 : 0) +
+            (d.planExpiresAt ? 100 : 0) +
+            (d.lastPaymentAt ? 50 : 0);
+          const existing = keptByEmail.get(ownerEm);
+          if (!existing) {
+            keptByEmail.set(ownerEm, { id, score });
+          } else if (score > existing.score) {
+            cancelPendingWritesFor('tenants', existing.id);
+            deleteOps.push(deleteDoc(doc(db, 'tenants', existing.id)).catch(() => {}));
+            removedTenantIds.push(existing.id);
+            removedTenants += 1;
+            keptByEmail.set(ownerEm, { id, score });
+          } else {
+            cancelPendingWritesFor('tenants', id);
+            deleteOps.push(deleteDoc(doc(db, 'tenants', id)).catch(() => {}));
+            removedTenantIds.push(id);
+            removedTenants += 1;
+          }
+        }
+      }
+
+      // 2. Clean duplicate / alias users in 'users' and 'usuarios'
+      const canonicalUidByEmail: Record<string, string> = {
+        'adm_cledison@outlook.com': 'x9LtAZ0RAMTyOPmZelhVoyTDAVx2',
+        'michel.lima20000@gmail.com': '8vMouomTIqbZegeXq9DkT8bPPha2',
+        'carollimap1993@gmail.com': 'JBLyrtB5y3cSN8Xll1vypnxAGK02',
+      };
+
+      const cleanUserCollection = async (snap: any, collName: 'users' | 'usuarios') => {
+        const seenByEmail = new Map<string, { docId: string; score: number }>();
+        const list: Array<{ docId: string; data: any }> = [];
+        snap?.forEach((dSnap: any) => {
+          list.push({ docId: dSnap.id, data: dSnap.data() || {} });
+        });
+
+        for (const item of list) {
+          const em = String(item.data.email || '').toLowerCase().trim();
+          const isBad =
+            !em ||
+            isLegacyAliasEmail(em) ||
+            isDeactivatedAccount(em) ||
+            isMockEmail(em) ||
+            deletedKeys.has(em) ||
+            isOperatorDeleted(em, item.docId);
+
+          if (isBad) {
+            cancelPendingWritesFor(collName, item.docId);
+            deleteOps.push(deleteDoc(doc(db, collName, item.docId)).catch(() => {}));
+            if (em && !isSuperAdminEmail(em)) {
+              await deleteMasterUserCloud(item.data.tenantId || '', currentUser.email!, item.docId, em).catch(() => false);
+            }
+            removedUsers += 1;
+            continue;
+          }
+
+          const canonicalUid = canonicalUidByEmail[em];
+          const score =
+            (canonicalUid && item.docId === canonicalUid ? 1000 : 0) +
+            (item.docId === em ? 100 : 0) +
+            (item.data.role === 'admin' ? 50 : 0);
+
+          const existing = seenByEmail.get(em);
+          if (!existing) {
+            seenByEmail.set(em, { docId: item.docId, score });
+          } else if (score > existing.score) {
+            cancelPendingWritesFor(collName, existing.docId);
+            deleteOps.push(deleteDoc(doc(db, collName, existing.docId)).catch(() => {}));
+            removedUsers += 1;
+            seenByEmail.set(em, { docId: item.docId, score });
+          } else {
+            cancelPendingWritesFor(collName, item.docId);
+            deleteOps.push(deleteDoc(doc(db, collName, item.docId)).catch(() => {}));
+            removedUsers += 1;
+          }
+        }
+      };
+
+      await cleanUserCollection(usersSnap, 'users');
+      await cleanUserCollection(usuariosSnap, 'usuarios');
+
+      await Promise.all(deleteOps);
+
+      for (const tid of removedTenantIds) {
+        addLocalDeletedAccountKeys([tid]);
+        await deleteTenantAccountCloud(tid, currentUser.email).catch(() => false);
+      }
+      for (const legacyEm of Array.from(LEGACY_ALIAS_EMAILS)) {
+        await deleteMasterUserCloud('', currentUser.email, '', legacyEm).catch(() => false);
+      }
+
+      await loadMonitoredAccounts();
+      playTone('start');
+      return { removedTenants, removedUsers };
+    } catch (err) {
+      console.warn('Erro ao limpar contas duplicadas:', err);
+      return { removedTenants, removedUsers };
+    }
+  };
+
   return (
     <DriftParkContext.Provider
       value={{
         currentUser,
+        isSuperAdmin,
         currentTenant,
         allTenants,
         vehicles,
@@ -3798,6 +5458,20 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         getSynchronizedNow,
         isAlarmMuted,
         toggleAlarmMute,
+        accountNotifications,
+        unreadNotificationsCount,
+        masterBillingConfig,
+        monitoredAccounts,
+        loadingMonitoredAccounts,
+        loadMonitoredAccounts,
+        validateAccountSubscription,
+        sendBillingNotification,
+        runExpirationWarningsSweep,
+        saveMasterBillingConfig,
+        deleteAccountAsSuperAdmin,
+        deleteUserAsSuperAdmin,
+        cleanupDuplicateAccountsAsSuperAdmin,
+        markAccountNotificationRead,
         login,
         register,
         logout,

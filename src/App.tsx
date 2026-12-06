@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { useState } from 'react';
 import { DriftParkProvider, useDriftPark } from './context/DriftParkContext';
 import { LoginScreen } from './screens/LoginScreen';
 import { DashboardScreen } from './screens/DashboardScreen';
@@ -11,8 +11,10 @@ import { NewRentalScreen } from './screens/NewRentalScreen';
 import { HistoryScreen } from './screens/HistoryScreen';
 import { QueueScreen } from './screens/QueueScreen';
 import { ManagementScreen } from './screens/ManagementScreen';
+import { SuperAdminScreen } from './screens/SuperAdminScreen';
 import { TopHeader } from './components/TopHeader';
 import { BottomNav } from './components/BottomNav';
+import { BillingNoticeBar } from './components/BillingNoticeBar';
 import { safeGetItem, safeSetItem, safeRemoveItem } from './utils/safeStorage';
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -121,8 +123,11 @@ class ErrorBoundary extends React.Component<
 const AppContent: React.FC = () => {
   const {
     currentUser,
+    isSuperAdmin,
     activeTab,
   } = useDriftPark();
+
+  const [isBillingInboxOpen, setIsBillingInboxOpen] = useState(false);
 
   // Active Screen Renderer
   const renderScreen = () => {
@@ -137,6 +142,8 @@ const AppContent: React.FC = () => {
         return <QueueScreen />;
       case 'gestao':
         return <ManagementScreen />;
+      case 'master':
+        return isSuperAdmin ? <SuperAdminScreen /> : <DashboardScreen />;
       default:
         return <DashboardScreen />;
     }
@@ -153,7 +160,14 @@ const AppContent: React.FC = () => {
           ) : (
             <div className="flex-1 flex flex-col min-h-0">
               {/* App Top Header */}
-              <TopHeader />
+              <TopHeader onOpenNotifications={() => setIsBillingInboxOpen(true)} />
+
+              {/* Billing & Expiration Warning Bar + Modals */}
+              <BillingNoticeBar
+                isInboxOpen={isBillingInboxOpen}
+                onOpenInbox={() => setIsBillingInboxOpen(true)}
+                onCloseInbox={() => setIsBillingInboxOpen(false)}
+              />
 
               {/* Scrollable Screen Content */}
               <main className="flex-1 overflow-y-auto px-4 py-3.5 scroll-smooth">
@@ -162,7 +176,7 @@ const AppContent: React.FC = () => {
                 </ErrorBoundary>
               </main>
 
-              {/* Fixed Bottom Navigation (5 tabs) */}
+              {/* Fixed Bottom Navigation */}
               <BottomNav />
             </div>
           )}

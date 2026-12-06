@@ -24,6 +24,8 @@ export interface UserProfile {
   savedPassword?: string;
 }
 
+export type SubscriptionStatus = 'ativa' | 'vencendo' | 'expirada' | 'bloqueada' | 'pendente';
+
 export interface Tenant {
   id: string;
   name: string;
@@ -34,6 +36,75 @@ export interface Tenant {
   pricing: {
     [durationMinutes: number]: number;
   };
+  ownerEmail?: string;
+  ownerName?: string;
+  subscriptionStatus?: SubscriptionStatus;
+  planExpiresAt?: number;
+  lastPaymentAt?: number;
+  lastPaymentAmount?: number;
+  lastPaymentMethod?: string;
+  lastValidatedBy?: string;
+  monthlyPrice?: number;
+  isSuspended?: boolean;
+  lastNotified30dCycle?: number;
+  lastNotified5dCycle?: number;
+  updatedAt?: number;
+}
+
+export type NotificationType =
+  | 'warning_30d'
+  | 'warning_5d'
+  | 'expired'
+  | 'payment_confirmed'
+  | 'manual_billing';
+
+export interface AccountNotification {
+  id: string;
+  tenantId: string;
+  recipientEmail?: string;
+  title: string;
+  message: string;
+  type: NotificationType;
+  daysRemaining?: number;
+  expiresAt?: number;
+  read: boolean;
+  createdAt: number;
+  createdBy: string;
+}
+
+export interface MasterBillingConfig {
+  pixKey: string;
+  pixReceiverName: string;
+  defaultMonthlyPrice: number;
+  customReminderNote?: string;
+  updatedAt?: number;
+}
+
+export interface MonitoredAccountSummary {
+  tenantId: string;
+  parkName: string;
+  city: string;
+  ownerName: string;
+  ownerEmail: string;
+  active: boolean;
+  isSuspended: boolean;
+  subscriptionStatus: SubscriptionStatus;
+  planExpiresAt?: number;
+  daysRemaining: number | null;
+  lastPaymentAt?: number;
+  lastPaymentAmount?: number;
+  lastPaymentMethod?: string;
+  lastValidatedBy?: string;
+  monthlyPrice?: number;
+  vehiclesCount: number;
+  operatorsCount: number;
+  rentalsCount: number;
+  activeRentalsCount: number;
+  lastActivityAt?: number;
+  operators: UserProfile[];
+  users?: UserProfile[];
+  notifications: AccountNotification[];
+  rawTenantIds?: string[];
 }
 
 export interface Vehicle {

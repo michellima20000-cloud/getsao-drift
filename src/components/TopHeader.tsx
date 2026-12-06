@@ -9,11 +9,19 @@ import {
   AlertTriangle,
   ExternalLink,
   X,
+  Bell,
 } from 'lucide-react';
 
-export const TopHeader: React.FC = () => {
+interface TopHeaderProps {
+  onOpenNotifications?: () => void;
+}
+
+export const TopHeader: React.FC<TopHeaderProps> = ({ onOpenNotifications }) => {
   const {
     currentUser,
+    isSuperAdmin,
+    currentTenant,
+    unreadNotificationsCount,
     logout,
     isSyncing,
     isFirestoreOnline,
@@ -24,6 +32,11 @@ export const TopHeader: React.FC = () => {
   } = useDriftPark();
 
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
+
+  const daysRemaining = React.useMemo(() => {
+    if (!currentTenant?.planExpiresAt) return null;
+    return Math.ceil((Number(currentTenant.planExpiresAt) - Date.now()) / (24 * 60 * 60 * 1000));
+  }, [currentTenant?.planExpiresAt]);
 
   return (
     <>
@@ -71,10 +84,40 @@ export const TopHeader: React.FC = () => {
             </div>
           </div>
 
-          {/* Right Tools: PWA Install, Cloud Sync & User Menu */}
+          {/* Right Tools: PWA Install, Notifications, Cloud Sync & User Menu */}
           <div className="flex items-center gap-1.5 sm:gap-2">
             {/* PWA Install Button */}
             <PWAInstallButton variant="header" />
+
+            {/* Billing & Expiration Notification Bell (for client accounts) */}
+            {!isSuperAdmin && onOpenNotifications && (
+              <button
+                type="button"
+                onClick={onOpenNotifications}
+                title="Avisos de vencimento e pagamento Pix"
+                className={`relative p-1.5 rounded-lg border transition-all cursor-pointer ${
+                  unreadNotificationsCount > 0 || (daysRemaining !== null && daysRemaining <= 5)
+                    ? 'bg-orange-500/15 border-orange-500/45 text-orange-300 hover:bg-orange-500/25'
+                    : daysRemaining !== null && daysRemaining <= 30
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                    : 'bg-[#141E38] border-slate-700/80 text-slate-300 hover:text-cyan-300'
+                }`}
+              >
+                <Bell
+                  size={14}
+                  className={
+                    unreadNotificationsCount > 0 || (daysRemaining !== null && daysRemaining <= 5)
+                      ? 'animate-pulse'
+                      : ''
+                  }
+                />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-4 h-4 px-1 rounded-full bg-orange-500 text-slate-950 text-[9px] font-black flex items-center justify-center shadow-[0_0_6px_rgba(249,115,22,0.8)]">
+                    {unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Cloud Sync Status & Instant Refresh */}
             <button
@@ -135,12 +178,18 @@ export const TopHeader: React.FC = () => {
                   <div className="mt-1 flex items-center gap-1 text-[10px]">
                     <span
                       className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                        currentUser?.role === 'admin'
-                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                          : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                        isSuperAdmin
+                          ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50'
+                          : currentUser?.role === 'admin'
+                          ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                          : 'bg-slate-700/60 text-slate-300 border border-slate-600/50'
                       }`}
                     >
-                      {currentUser?.role === 'admin' ? '👑 Administrador' : '🏎️ Operador'}
+                      {isSuperAdmin
+                        ? '👑 Administrador Supremo'
+                        : currentUser?.role === 'admin'
+                        ? '🏁 Cliente (Admin da Pista)'
+                        : '🏎️ Operador'}
                     </span>
                   </div>
                 </div>

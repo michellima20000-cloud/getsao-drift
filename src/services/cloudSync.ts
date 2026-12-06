@@ -1,4 +1,12 @@
-import { Vehicle, Rental, QueueItem, UserProfile } from '../types';
+import {
+  Vehicle,
+  Rental,
+  QueueItem,
+  UserProfile,
+  AccountNotification,
+  MasterBillingConfig,
+  MonitoredAccountSummary,
+} from '../types';
 
 export interface TenantCloudPayload {
   vehicles?: Vehicle[];
@@ -235,6 +243,7 @@ export async function findUserInCloudByEmail(email: string): Promise<UserProfile
 
   if (
     cleanEmail === 'michel.lima20000@gmail.com' ||
+    cleanEmail === 'michel.lima2000@gmail.com' ||
     cleanEmail === 'michellimasilva979@gmail.com' ||
     cleanEmail === 'michelsilvallima123@gmail.com'
   ) {
@@ -347,4 +356,206 @@ export function subscribeTenantStream(
       eventSource = null;
     }
   };
+}
+
+// ============================================================================
+// SUPER ADMIN (ADMINISTRADOR SUPREMO) & NOTIFICAÇÕES DE VENCIMENTO (30d / 5d)
+// ============================================================================
+
+export async function fetchMasterAccountsCloud(): Promise<{
+  accounts: MonitoredAccountSummary[];
+  config?: MasterBillingConfig;
+} | null> {
+  try {
+    const json = await apiFetch('/api/cloud/master/accounts');
+    if (json?.success) {
+      return {
+        accounts: Array.isArray(json.accounts) ? json.accounts : [],
+        config: json.config,
+      };
+    }
+  } catch (err) {
+    console.warn('Aviso ao carregar contas monitoradas:', err);
+  }
+  return null;
+}
+
+export async function validateTenantAccountCloud(
+  tenantId: string,
+  adminEmail: string,
+  options: {
+    monthsToAdd?: number;
+    paymentDate?: number;
+    customExpiresAt?: number;
+    amount?: number;
+    suspend?: boolean;
+    notes?: string;
+    ownerEmail?: string;
+    ownerName?: string;
+    parkName?: string;
+  }
+): Promise<MonitoredAccountSummary | null> {
+  if (!tenantId) return null;
+  try {
+    const json = await apiFetch(
+      `/api/cloud/master/accounts/${encodeURIComponent(tenantId)}/validate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...options, adminEmail }),
+      }
+    );
+    if (json?.success && json?.account) {
+      return json.account as MonitoredAccountSummary;
+    }
+  } catch (err) {
+    console.warn('Aviso ao validar conta na nuvem:', err);
+  }
+  return null;
+}
+
+export async function sendTenantNotificationCloud(
+  tenantId: string,
+  adminEmail: string,
+  payload: {
+    title: string;
+    message: string;
+    type?: AccountNotification['type'];
+    recipientEmail?: string;
+    daysRemaining?: number;
+    expiresAt?: number;
+  }
+): Promise<AccountNotification | null> {
+  if (!tenantId) return null;
+  try {
+    const json = await apiFetch(
+      `/api/cloud/master/accounts/${encodeURIComponent(tenantId)}/notify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, adminEmail }),
+      }
+    );
+    if (json?.success && json?.notification) {
+      return json.notification as AccountNotification;
+    }
+  } catch (err) {
+    console.warn('Aviso ao enviar notificação para conta:', err);
+  }
+  return null;
+}
+
+export async function deleteTenantAccountCloud(
+  tenantId: string,
+  adminEmail: string,
+  extra?: { rawTenantIds?: string[]; ownerEmail?: string }
+): Promise<boolean> {
+  if (!tenantId || !adminEmail) return false;
+  try {
+    const json = await apiFetch(
+      `/api/cloud/master/accounts/${encodeURIComponent(tenantId)}/delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ adminEmail, ...(extra || {}) }),
+      }
+    );
+    return Boolean(json?.success);
+  } catch (err) {
+    console.warn('Aviso ao excluir conta na nuvem:', err);
+  }
+  return false;
+}
+
+export async function deleteMasterUserCloud(
+  tenantId: string,
+  adminEmail: string,
+  userId: string,
+  email: string
+): Promise<boolean> {
+  if (!adminEmail || (!userId && !email)) return false;
+  try {
+    const json = await apiFetch('/api/cloud/master/users/delete', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId, adminEmail, userId, email }),
+    });
+    return Boolean(json?.success);
+  } catch (err) {
+    console.warn('Aviso ao excluir usuário na nuvem:', err);
+  }
+  return false;
+}
+
+export async function checkAllExpirationsCloud(adminEmail?: string): Promise<number> {
+  try {
+    const json = await apiFetch('/api/cloud/master/check-expirations', {
+      method: 'POST',
+      body: JSON.stringify({ adminEmail }),
+    });
+    if (json?.success) {
+      return Number(json.createdCount) || 0;
+    }
+  } catch {}
+  return 0;
+}
+
+export async function fetchMasterBillingConfigCloud(): Promise<MasterBillingConfig | null> {
+  try {
+    const json = await apiFetch('/api/cloud/master/config');
+    if (json?.success && json?.config) {
+      return json.config as MasterBillingConfig;
+    }
+  } catch {}
+  return null;
+}
+
+export async function saveMasterBillingConfigCloud(
+  adminEmail: string,
+  config: Partial<MasterBillingConfig>
+): Promise<MasterBillingConfig | null> {
+  try {
+    const json = await apiFetch('/api/cloud/master/config', {
+      method: 'POST',
+      body: JSON.stringify({ ...config, adminEmail }),
+    });
+    if (json?.success && json?.config) {
+      return json.config as MasterBillingConfig;
+    }
+  } catch {}
+  return null;
+}
+
+export async function fetchTenantNotificationsCloud(tenantId: string): Promise<{
+  notifications: AccountNotification[];
+  subscription?: {
+    active: boolean;
+    isSuspended: boolean;
+    planExpiresAt?: number;
+    subscriptionStatus?: string;
+    daysRemaining: number | null;
+  };
+  config?: MasterBillingConfig;
+} | null> {
+  if (!tenantId) return null;
+  try {
+    const json = await apiFetch(`/api/cloud/tenants/${encodeURIComponent(tenantId)}/notifications`);
+    if (json?.success) {
+      return {
+        notifications: Array.isArray(json.notifications) ? json.notifications : [],
+        subscription: json.subscription,
+        config: json.config,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+export async function markNotificationReadCloud(
+  tenantId: string,
+  notificationId?: string
+): Promise<void> {
+  if (!tenantId) return;
+  try {
+    await apiFetch(`/api/cloud/tenants/${encodeURIComponent(tenantId)}/notifications/read`, {
+      method: 'POST',
+      body: JSON.stringify({ notificationId }),
+    });
+  } catch {}
 }

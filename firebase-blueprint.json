@@ -90,9 +90,66 @@
         "state": { "type": "string", "description": "Estado UF." },
         "code": { "type": "string", "description": "Código curto da pista." },
         "ownerUid": { "type": "string", "description": "UID do Administrador dono da pista." },
+        "ownerEmail": { "type": "string", "description": "E-mail do administrador proprietário da pista." },
+        "ownerName": { "type": "string", "description": "Nome do administrador proprietário da pista." },
+        "active": { "type": "boolean", "description": "Indica se a conta está ativa." },
+        "isSuspended": { "type": "boolean", "description": "Indica se a conta foi bloqueada pelo Administrador Supremo." },
+        "subscriptionStatus": { "type": "string", "enum": ["ativa", "vencendo", "expirada", "bloqueada", "pendente"], "description": "Status atual da assinatura." },
+        "planExpiresAt": { "type": "number", "description": "Timestamp Unix do vencimento da assinatura." },
+        "lastPaymentAt": { "type": "number", "description": "Timestamp Unix do último pagamento Pix validado." },
+        "lastPaymentAmount": { "type": "number", "description": "Valor do último pagamento Pix validado." },
+        "lastPaymentMethod": { "type": "string", "description": "Método do último pagamento (ex: PIX)." },
+        "lastValidatedBy": { "type": "string", "description": "E-mail do Administrador Supremo que validou a conta." },
+        "monthlyPrice": { "type": "number", "description": "Valor mensal configurado para a conta." },
+        "updatedAt": { "type": "number", "description": "Timestamp Unix da última atualização." },
         "pricing": { "type": "object", "description": "Mapeamento de duração em minutos para valor em reais." }
       },
       "required": ["id", "name"]
+    },
+    "AccountNotification": {
+      "title": "AccountNotification",
+      "description": "Aviso de cobrança, vencimento (30 dias / 5 dias) ou confirmação de Pix enviado para uma conta.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Identificador único da notificação." },
+        "tenantId": { "type": "string", "description": "Identificador do tenant destinatário." },
+        "recipientEmail": { "type": "string", "description": "E-mail do administrador destinatário." },
+        "title": { "type": "string", "description": "Título do aviso." },
+        "message": { "type": "string", "description": "Mensagem detalhada do aviso." },
+        "type": { "type": "string", "enum": ["warning_30d", "warning_5d", "expired", "payment_confirmed", "manual_billing"], "description": "Categoria do aviso." },
+        "daysRemaining": { "type": "number", "description": "Dias restantes até o vencimento no momento do aviso." },
+        "expiresAt": { "type": "number", "description": "Timestamp Unix da data de vencimento." },
+        "read": { "type": "boolean", "description": "Indica se o aviso já foi lido." },
+        "createdAt": { "type": "number", "description": "Timestamp Unix de criação do aviso." },
+        "createdBy": { "type": "string", "description": "Quem emitiu o aviso (sistema ou Administrador Supremo)." }
+      },
+      "required": ["id", "tenantId", "title", "message", "type", "read", "createdAt", "createdBy"]
+    },
+    "MasterBillingConfig": {
+      "title": "MasterBillingConfig",
+      "description": "Configuração global de recebimento Pix e mensalidade gerenciada pelo Administrador Supremo.",
+      "type": "object",
+      "properties": {
+        "pixKey": { "type": "string", "description": "Chave Pix oficial para pagamentos de mensalidade." },
+        "pixReceiverName": { "type": "string", "description": "Nome do recebedor Pix." },
+        "defaultMonthlyPrice": { "type": "number", "description": "Valor padrão da mensalidade em reais." },
+        "customReminderNote": { "type": "string", "description": "Instruções adicionais de pagamento." },
+        "updatedAt": { "type": "number", "description": "Timestamp Unix de atualização." }
+      },
+      "required": ["pixKey", "pixReceiverName", "defaultMonthlyPrice"]
+    },
+    "DeletedAccount": {
+      "title": "DeletedAccount",
+      "description": "Registro de exclusão permanente para evitar recriação de contas ou e-mails duplicados.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Chave normalizada do registro de exclusão." },
+        "tenantId": { "type": "string", "description": "ID da conta/pista excluída." },
+        "email": { "type": "string", "description": "E-mail do proprietário excluído." },
+        "deletedBy": { "type": "string", "description": "E-mail do Administrador Supremo que excluiu." },
+        "deletedAt": { "type": "number", "description": "Timestamp Unix da exclusão." }
+      },
+      "required": ["id", "deletedAt"]
     }
   },
   "firestore": {
@@ -114,7 +171,19 @@
     },
     "/tenants/{tenantId}": {
       "schema": "TenantSettings",
-      "description": "Configurações do tenant, dados da pista e tabela de preços."
+      "description": "Configurações do tenant, dados da pista, vencimento de assinatura e tabela de preços."
+    },
+    "/notifications/{notificationId}": {
+      "schema": "AccountNotification",
+      "description": "Avisos de vencimento (30d / 5d) e confirmações de pagamento Pix por conta."
+    },
+    "/master_config/{configId}": {
+      "schema": "MasterBillingConfig",
+      "description": "Configurações globais de cobrança Pix do Administrador Supremo."
+    },
+    "/deleted_accounts/{accountId}": {
+      "schema": "DeletedAccount",
+      "description": "Tombstones de contas e usuários excluídos pelo Administrador Supremo."
     }
   }
 }
