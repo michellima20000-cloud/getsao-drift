@@ -452,7 +452,7 @@ function evaluateTenantBillingNotices(tenantData: any): { changed: boolean; crea
   const expiresAt = Number(tenantData.planExpiresAt);
   const daysRemaining = computeDaysRemaining(expiresAt);
 
-  if (daysRemaining === null || daysRemaining > 30) {
+  if (daysRemaining === null || daysRemaining > 5) {
     return { changed, created };
   }
 
@@ -465,7 +465,7 @@ function evaluateTenantBillingNotices(tenantData: any): { changed: boolean; crea
 
   const pushDeterministic = (
     suffix: string,
-    type: 'warning_30d' | 'warning_5d' | 'expired',
+    type: 'warning_5d' | 'expired',
     title: string,
     message: string
   ) => {
@@ -494,21 +494,14 @@ function evaluateTenantBillingNotices(tenantData: any): { changed: boolean; crea
       'expired',
       'expired',
       'Assinatura Vencida — Renovação Necessária',
-      `Sua assinatura do Drift Park venceu em ${dateStr}.${pixHint} Após o Pix, sua conta será ativada por +1 mês.`
+      `Sua assinatura do Drift Park venceu em ${dateStr}.${pixHint} Faça o pagamento via Pix para ativar por +1 mês.`
     );
-  } else if (daysRemaining <= 5) {
+  } else {
     pushDeterministic(
       '5d',
       'warning_5d',
       `URGENTE: Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer!`,
-      `Sua conta vence em ${dateStr} (faltam apenas ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'}). Lembre-se de fazer o pagamento via Pix para ativar mais 1 mês.${pixHint}`
-    );
-  } else {
-    pushDeterministic(
-      '30d',
-      'warning_30d',
-      `Aviso de Vencimento: Faltam ${daysRemaining} dias`,
-      `Sua conta do Drift Park vence em ${dateStr} (faltam ${daysRemaining} dias). Programe seu pagamento via Pix.${pixHint}`
+      `Sua conta do Drift Park vence em ${dateStr} (faltam apenas ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'}). Lembre-se de fazer o pagamento via Pix para ativar mais 1 mês.${pixHint}`
     );
   }
 
@@ -1306,14 +1299,47 @@ app.post('/api/cloud/master/accounts/:tenantId/validate', (req, res) => {
   if (safeValidateId === 'tenant_drift_01' || isSuperAdminEmail(current.ownerEmail)) {
     return res.status(403).json({ error: 'Conta do Administrador Supremo é protegida.' });
   }
-  clearDeletedAccount(safeValidateId, ownerEmail || current.ownerEmail);
+
+  const resolvedEmail = (ownerEmail || current.ownerEmail || (safeValidateId === 'tenant_adm_cledison_outlook_com' ? 'adm_cledison@outlook.com' : ''))
+    .toLowerCase()
+    .trim();
+  clearDeletedAccount(tenantId, resolvedEmail);
+  clearDeletedAccount(safeValidateId, resolvedEmail);
+
   const now = Date.now();
   const hasValidPaymentDate = paymentDate !== undefined && Number.isFinite(Number(paymentDate)) && Number(paymentDate) > 0;
   const effectivePaymentAt = hasValidPaymentDate ? Number(paymentDate) : now;
 
-  if (ownerEmail) current.ownerEmail = String(ownerEmail).toLowerCase().trim();
-  if (ownerName) current.ownerName = String(ownerName).trim();
+  if (ownerEmail) {
+    current.ownerEmail = String(ownerEmail).toLowerCase().trim();
+  } else if (safeValidateId === 'tenant_adm_cledison_outlook_com' && !current.ownerEmail) {
+    current.ownerEmail = 'adm_cledison@outlook.com';
+  }
+  if (ownerName) {
+    current.ownerName = String(ownerName).trim();
+  } else if (safeValidateId === 'tenant_adm_cledison_outlook_com' && !current.ownerName) {
+    current.ownerName = 'Admcledison';
+  }
   if (parkName) current.name = String(parkName).trim();
+
+  // Garante que o dono apareça na lista de usuários retornada no resumo da conta
+  current.users = Array.isArray(current.users) ? current.users : [];
+  if (current.ownerEmail) {
+    const cleanOwner = String(current.ownerEmail).toLowerCase().trim();
+    const hasOwnerInUsers = current.users.some(
+      (u: any) => (u?.email || '').toLowerCase().trim() === cleanOwner
+    );
+    if (!hasOwnerInUsers) {
+      current.users.unshift({
+        id: `usr_${safeValidateId}`,
+        email: cleanOwner,
+        name: current.ownerName || current.name || 'Administrador',
+        role: 'admin',
+        tenantId: safeValidateId,
+        createdAt: current.createdAt || now,
+      });
+    }
+  }
 
   if (typeof suspend === 'boolean') {
     current.isSuspended = suspend;

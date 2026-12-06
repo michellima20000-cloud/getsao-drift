@@ -32,7 +32,7 @@ import {
 import { RegisteredUsersPanel } from '../components/RegisteredUsersPanel';
 
 type AccountFilter = 'todas' | 'ativas' | 'vencendo' | 'vencidas';
-type SuperAdminView = 'tudo' | 'usuarios' | 'pistas';
+type SuperAdminView = 'usuarios' | 'pistas';
 
 function formatDatePtBr(ts?: number): string {
   if (!ts || !Number.isFinite(ts)) return 'Sem prazo definido';
@@ -105,7 +105,7 @@ export const SuperAdminScreen: React.FC = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filter, setFilter] = useState<AccountFilter>('todas');
-  const [viewSection, setViewSection] = useState<SuperAdminView>('tudo');
+  const [viewSection, setViewSection] = useState<SuperAdminView>('usuarios');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; msg: string } | null>(null);
 
   // Pix & Billing Config Drawer
@@ -141,6 +141,31 @@ export const SuperAdminScreen: React.FC = () => {
   const [expandedNoticesTenant, setExpandedNoticesTenant] = useState<string | null>(null);
   const [confirmSuspendTarget, setConfirmSuspendTarget] = useState<MonitoredAccountSummary | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<MonitoredAccountSummary | null>(null);
+  const [lastActivatedSignal, setLastActivatedSignal] = useState<{ tenantId: string; ts: number } | null>(null);
+
+  const paymentDateTs = useMemo(() => parseDateInputToLocalNoon(paymentDateInput), [paymentDateInput]);
+  const { rawGeneratedNextDueTs, activeGeneratedNextDueTs, wasAutoAdvancedDue } = useMemo(() => {
+    const raw = addMonthsFromDateInput(paymentDateInput, validateMonths);
+    if (!raw) {
+      return { rawGeneratedNextDueTs: null, activeGeneratedNextDueTs: null, wasAutoAdvancedDue: false };
+    }
+    const now = Date.now();
+    if (raw > now) {
+      return { rawGeneratedNextDueTs: raw, activeGeneratedNextDueTs: raw, wasAutoAdvancedDue: false };
+    }
+    let step = 2;
+    let candidate = addMonthsFromDateInput(paymentDateInput, validateMonths * step);
+    while (candidate && candidate <= now && step < 24) {
+      step += 1;
+      candidate = addMonthsFromDateInput(paymentDateInput, validateMonths * step);
+    }
+    const fallbackToday = addMonthsFromDateInput(toLocalDateInputValue(new Date()), validateMonths);
+    return {
+      rawGeneratedNextDueTs: raw,
+      activeGeneratedNextDueTs: candidate && candidate > now ? candidate : fallbackToday,
+      wasAutoAdvancedDue: true,
+    };
+  }, [paymentDateInput, validateMonths]);
 
   React.useEffect(() => {
     setPixKeyInput(masterBillingConfig.pixKey || '');
@@ -300,18 +325,19 @@ export const SuperAdminScreen: React.FC = () => {
     }
   };
 
-  const paymentDateTs = useMemo(() => parseDateInputToLocalNoon(paymentDateInput), [paymentDateInput]);
-  const generatedNextDueTs = useMemo(
-    () => addMonthsFromDateInput(paymentDateInput, validateMonths),
-    [paymentDateInput, validateMonths]
-  );
+  const markAccountActivatedOnScreen = (tenantId: string) => {
+    setLastActivatedSignal({ tenantId, ts: Date.now() });
+    if (filter === 'vencidas' || filter === 'vencendo') {
+      setFilter('todas');
+    }
+  };
 
   const openValidateModal = (acc: MonitoredAccountSummary, mode: 'months' | 'custom_date' = 'months', months = 1) => {
     setValidateTarget(acc);
     setValidateMode(mode);
     setValidateMonths(months);
     setPaymentDateInput(toLocalDateInputValue(new Date()));
-    const defaultAmt = acc.monthlyPrice || masterBillingConfig.defaultMonthlyPrice || 99.9;
+    const defaultAmt = acc.lastPaymentAmount || acc.monthlyPrice || masterBillingConfig.defaultMonthlyPrice || 99.9;
     setValidateAmount(String(defaultAmt));
     setValidateNotes(
       mode === 'months'
@@ -336,7 +362,7 @@ export const SuperAdminScreen: React.FC = () => {
     try {
       const parsedAmount = Number(validateAmount.replace(',', '.'));
       if (validateMode === 'months') {
-        if (!paymentDateTs || !generatedNextDueTs) {
+        if (!paymentDateTs || !activeGeneratedNextDueTs) {
           showToast('error', 'Selecione no calendário o dia em que o cliente pagou.');
           setValidatingAction(false);
           return;
@@ -344,7 +370,7 @@ export const SuperAdminScreen: React.FC = () => {
         const ok = await validateAccountSubscription(validateTarget.tenantId, {
           paymentDate: paymentDateTs,
           monthsToAdd: validateMonths,
-          customExpiresAt: generatedNextDueTs,
+          customExpiresAt: activeGeneratedNextDueTs,
           amount: Number.isFinite(parsedAmount) && parsedAmount > 0 ? parsedAmount : undefined,
           suspend: false,
           notes: validateNotes,
@@ -353,9 +379,10 @@ export const SuperAdminScreen: React.FC = () => {
           parkName: validateTarget.parkName,
         });
         if (ok) {
+          markAccountActivatedOnScreen(validateTarget.tenantId);
           showToast(
             'success',
-            `Conta ${validateTarget.parkName} ativada! Pago em ${formatDatePtBr(paymentDateTs)} • Próximo vencimento: ${formatDatePtBr(generatedNextDueTs)}.`
+            `Conta ${validateTarget.parkName} ativada! Pago em ${formatDatePtBr(paymentDateTs)} • Próximo vencimento: ${formatDatePtBr(activeGeneratedNextDueTs)}.`
           );
           setValidateTarget(null);
         } else {
@@ -378,6 +405,7 @@ export const SuperAdminScreen: React.FC = () => {
           parkName: validateTarget.parkName,
         });
         if (ok) {
+          markAccountActivatedOnScreen(validateTarget.tenantId);
           showToast('success', `Vencimento da conta ${validateTarget.parkName} atualizado para ${formatDatePtBr(customTs)}.`);
           setValidateTarget(null);
         } else {
@@ -477,6 +505,7 @@ export const SuperAdminScreen: React.FC = () => {
       parkName: acc.parkName,
     });
     if (ok) {
+      markAccountActivatedOnScreen(acc.tenantId);
       showToast(
         'success',
         `Conta ${acc.parkName} ativada/renovada manualmente por +${months} mês${months > 1 ? 'es' : ''}!`
@@ -497,6 +526,9 @@ export const SuperAdminScreen: React.FC = () => {
     });
     setConfirmSuspendTarget(null);
     if (ok) {
+      if (!nextSuspend) {
+        markAccountActivatedOnScreen(acc.tenantId);
+      }
       showToast(
         nextSuspend ? 'info' : 'success',
         nextSuspend ? `Conta ${acc.parkName} bloqueada.` : `Conta ${acc.parkName} reativada com sucesso!`
@@ -579,17 +611,17 @@ export const SuperAdminScreen: React.FC = () => {
     }
     if (acc.daysRemaining !== null && acc.daysRemaining <= 5) {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold animate-pulse">
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold">
           <BellRing size={11} />
-          Urgente ({acc.daysRemaining}d)
+          Ativa • {acc.daysRemaining}d
         </span>
       );
     }
     if (acc.daysRemaining !== null && acc.daysRemaining <= 30) {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">
-          <Clock size={11} />
-          Atenção ({acc.daysRemaining}d)
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+          <CheckCircle2 size={11} />
+          Ativa ({acc.daysRemaining}d)
         </span>
       );
     }
@@ -847,9 +879,8 @@ export const SuperAdminScreen: React.FC = () => {
       <div className="flex items-center gap-1.5 bg-[#111936] border border-[#1C2541] rounded-xl p-1.5">
         {(
           [
-            { id: 'tudo', label: 'Visão Completa' },
-            { id: 'usuarios', label: 'Usuários Cadastrados' },
-            { id: 'pistas', label: `Pistas / Contas (${monitoredAccounts.length})` },
+            { id: 'usuarios', label: `Painel de Usuários & Assinaturas (${monitoredAccounts.filter(a => !isSuperAdminEmail(a.ownerEmail)).length})` },
+            { id: 'pistas', label: `Pistas Detalhadas (${monitoredAccounts.length})` },
           ] as const
         ).map((mode) => (
           <button
@@ -872,6 +903,7 @@ export const SuperAdminScreen: React.FC = () => {
         <RegisteredUsersPanel
           accounts={monitoredAccounts}
           loading={loadingMonitoredAccounts}
+          lastActivatedSignal={lastActivatedSignal}
           onQuickRenew={handleQuickRenew}
           onOpenValidateModal={openValidateModal}
           onToggleSuspend={handleToggleSuspend}
@@ -950,18 +982,22 @@ export const SuperAdminScreen: React.FC = () => {
             const isConfirmingSuspend = confirmSuspendTarget?.tenantId === acc.tenantId;
             const isConfirmingDelete = confirmDeleteTarget?.tenantId === acc.tenantId;
 
+            const isRecentlyActivated = lastActivatedSignal?.tenantId === acc.tenantId;
+
             return (
               <div
                 key={acc.tenantId}
                 className={`bg-[#111936] rounded-2xl p-4 border transition-all ${
                   isMaster
                     ? 'border-amber-500/45 shadow-[0_0_18px_rgba(245,158,11,0.08)]'
+                    : isRecentlyActivated && acc.active && !acc.isSuspended && (acc.daysRemaining ?? 0) > 0
+                    ? 'border-emerald-400/80 shadow-[0_0_20px_rgba(16,185,129,0.22)]'
                     : acc.isSuspended || (acc.daysRemaining !== null && acc.daysRemaining <= 0)
                     ? 'border-rose-500/40'
                     : acc.daysRemaining !== null && acc.daysRemaining <= 5
                     ? 'border-orange-500/50'
                     : acc.daysRemaining !== null && acc.daysRemaining <= 30
-                    ? 'border-amber-500/40'
+                    ? 'border-emerald-500/35'
                     : 'border-[#1C2541]'
                 }`}
               >
@@ -1378,9 +1414,14 @@ export const SuperAdminScreen: React.FC = () => {
                   <div className="flex items-center justify-between">
                     <span className="text-emerald-300 font-semibold">Próximo Vencimento Gerado:</span>
                     <strong className="text-emerald-300 text-xs">
-                      {generatedNextDueTs ? formatDatePtBr(generatedNextDueTs) : '—'}
+                      {activeGeneratedNextDueTs ? formatDatePtBr(activeGeneratedNextDueTs) : '—'}
                     </strong>
                   </div>
+                  {wasAutoAdvancedDue && rawGeneratedNextDueTs && activeGeneratedNextDueTs && (
+                    <div className="text-[10px] text-amber-200 pt-0.5 border-t border-emerald-500/20">
+                      Como {formatDatePtBr(rawGeneratedNextDueTs)} já passou, o próximo ciclo ativo foi ajustado para {formatDatePtBr(activeGeneratedNextDueTs)} para a conta ficar <strong>Ativa</strong> imediatamente.
+                    </div>
+                  )}
                   <div className="text-[10px] text-slate-400 pt-0.5 border-t border-emerald-500/20">
                     Avisos automáticos serão disparados faltando 30 dias e 5 dias antes do vencimento.
                   </div>

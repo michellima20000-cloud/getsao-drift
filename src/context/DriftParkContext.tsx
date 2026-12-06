@@ -46,6 +46,7 @@ import {
   query,
   where,
   onSnapshot,
+  updateDoc,
   deleteDoc,
   checkEmailAlreadyExists,
   createSubAccountInAuth,
@@ -3975,22 +3976,24 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       return updated;
     });
 
-    replaceDocInCloud('tenants', activeTenantKey, {
-      id: activeTenantKey,
-      name: currentTenant.name || 'DRIFT PARK',
-      city: currentTenant.city || 'Pista Principal',
-      document: currentTenant.document || '00.000.000/0001-00',
-      active: currentTenant.active !== false,
-      ...(currentTenant.isSuspended !== undefined ? { isSuspended: currentTenant.isSuspended } : {}),
-      ...(currentTenant.ownerEmail ? { ownerEmail: currentTenant.ownerEmail } : {}),
-      ...(currentTenant.ownerName ? { ownerName: currentTenant.ownerName } : {}),
-      ...(currentTenant.planExpiresAt ? { planExpiresAt: currentTenant.planExpiresAt } : {}),
-      ...(currentTenant.subscriptionStatus ? { subscriptionStatus: currentTenant.subscriptionStatus } : {}),
-      ...(currentTenant.lastPaymentAt ? { lastPaymentAt: currentTenant.lastPaymentAt } : {}),
-      ...(currentTenant.lastPaymentAmount ? { lastPaymentAmount: currentTenant.lastPaymentAmount } : {}),
+    updateDoc(doc(db, 'tenants', activeTenantKey), {
       pricing: normalizedPricing,
       updatedAt: Date.now(),
-    }).catch(() => {});
+    }).catch(() =>
+      saveDocToCloud(
+        'tenants',
+        activeTenantKey,
+        {
+          id: activeTenantKey,
+          name: currentTenant.name || 'DRIFT PARK',
+          city: currentTenant.city || 'Pista Principal',
+          document: currentTenant.document || '00.000.000/0001-00',
+          pricing: normalizedPricing,
+          updatedAt: Date.now(),
+        },
+        true
+      ).catch(() => false)
+    );
     updatePricingCloud(activeTenantKey, normalizedPricing, true);
   };
 
@@ -4377,13 +4380,18 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           if (isMockEmail(rawOwnerEmail) || isDeactivatedAccount(rawOwnerEmail)) return;
           if (isTombstoned(rawId, canonKey, rawOwnerEmail)) return;
 
-          const acc = ensureAccount(rawId);
+          const acc = ensureAccount(canonKey);
           addRawTenantId(acc, rawId);
           if (d.id) addRawTenantId(acc, String(d.id));
 
           const prevTs = updatedAtMap.get(canonKey) || 0;
           const docTs = Number(d.updatedAt || d.lastPaymentAt || 0);
-          const docIsNewerOrFirst = !acc.planExpiresAt || docTs >= prevTs;
+          const docLastPay = Number(d.lastPaymentAt || 0);
+          const prevLastPay = Number(acc.lastPaymentAt || 0);
+          const docIsNewerOrFirst =
+            !acc.planExpiresAt ||
+            docLastPay > prevLastPay ||
+            (docLastPay === prevLastPay && docTs >= prevTs);
 
           if (d.name && (canonKey !== 'tenant_drift_01' || rawId === 'tenant_drift_01')) acc.parkName = d.name;
           if (d.city) acc.city = d.city;
@@ -4400,7 +4408,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           if (d.planExpiresAt && docIsNewerOrFirst) {
             acc.planExpiresAt = Number(d.planExpiresAt);
           }
-          if (docIsNewerOrFirst) {
+          if (docIsNewerOrFirst && (d.planExpiresAt || d.lastValidatedBy || d.isSuspended !== undefined || !acc.lastPaymentAt)) {
             if (d.isSuspended !== undefined) {
               acc.isSuspended = Boolean(d.isSuspended);
               acc.active = !acc.isSuspended;
@@ -4732,8 +4740,16 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     if (!isSuperAdmin || !currentUser?.email) return false;
     const now = Date.now();
     const existingAcc = monitoredAccounts.find(
-      (a) => a.tenantId === tenantId || isSameTenantId(a.tenantId, tenantId)
+      (a) =>
+        a.tenantId === tenantId ||
+        isSameTenantId(a.tenantId, tenantId) ||
+        Boolean(a.rawTenantIds && a.rawTenantIds.includes(tenantId))
     );
+    const canonicalTenantId =
+      isAdmcledisonAccount(tenantId) || isAdmcledisonAccount(options.ownerEmail || existingAcc?.ownerEmail)
+        ? 'tenant_adm_cledison_outlook_com'
+        : existingAcc?.tenantId || tenantId;
+
     const hasValidPaymentDate =
       options.paymentDate !== undefined && Number.isFinite(options.paymentDate) && options.paymentDate > 0;
     const effectivePaymentAt = hasValidPaymentDate ? Number(options.paymentDate) : now;
@@ -4759,9 +4775,11 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     });
 
     const resolvedOwnerEmail = (options.ownerEmail || existingAcc?.ownerEmail || '').toLowerCase().trim();
+    const resolvedOwnerName = options.ownerName || existingAcc?.ownerName || 'Administrador';
+    const resolvedParkName = options.parkName || existingAcc?.parkName || 'DRIFT PARK';
     const tenantUpdate: Record<string, any> = {
-      id: tenantId,
-      name: options.parkName || existingAcc?.parkName || 'DRIFT PARK',
+      id: canonicalTenantId,
+      name: resolvedParkName,
       city: existingAcc?.city || 'Pista Principal',
       active: nextActive,
       isSuspended: nextSuspended,
@@ -4769,7 +4787,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       updatedAt: now,
     };
     if (resolvedOwnerEmail) tenantUpdate.ownerEmail = resolvedOwnerEmail;
-    if (options.ownerName || existingAcc?.ownerName) tenantUpdate.ownerName = options.ownerName || existingAcc?.ownerName;
+    if (resolvedOwnerName) tenantUpdate.ownerName = resolvedOwnerName;
     if (nextExpiresAt) tenantUpdate.planExpiresAt = nextExpiresAt;
     if ((options.monthsToAdd && options.monthsToAdd > 0) || hasValidPaymentDate || (options.customExpiresAt && !nextSuspended)) {
       tenantUpdate.lastPaymentAt = effectivePaymentAt;
@@ -4781,22 +4799,57 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     // Clear any tombstone if reactivating/validating this account
-    removeLocalDeletedAccountKeys([tenantId, resolvedOwnerEmail]);
-    deleteDocToCloud('deleted_accounts', `del_${tenantId}`).catch(() => {});
+    const relatedIds = Array.from(
+      new Set([tenantId, canonicalTenantId, ...(existingAcc?.rawTenantIds || [])].filter(Boolean))
+    );
+    removeLocalDeletedAccountKeys([...relatedIds, resolvedOwnerEmail]);
     if (resolvedOwnerEmail) {
-      deleteDocToCloud('deleted_accounts', `del_${resolvedOwnerEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`).catch(() => {});
+      unmarkOperatorDeleted(resolvedOwnerEmail);
     }
+    for (const rid of relatedIds) {
+      if (rid === 'tenant_drift_01') continue;
+      const sanId = rid.replace(/[^a-zA-Z0-9_-]/g, '_');
+      deleteDocToCloud('deleted_accounts', `del_${rid}`).catch(() => {});
+      if (sanId !== rid) {
+        deleteDocToCloud('deleted_accounts', `del_${sanId}`).catch(() => {});
+      }
+    }
+    if (resolvedOwnerEmail) {
+      const sanEm = resolvedOwnerEmail.replace(/[^a-zA-Z0-9_-]/g, '_');
+      deleteDocToCloud('deleted_accounts', `del_${sanEm}`).catch(() => {});
+      deleteDocToCloud('deleted_accounts', `del_usr_${sanEm}`).catch(() => {});
+    }
+    getDocs(query(collection(db, 'deleted_accounts'), limit(150)))
+      .then((snap) => {
+        snap.forEach((dSnap) => {
+          const d = dSnap.data();
+          const dTid = String(d?.tenantId || '').toLowerCase().trim();
+          const dEm = String(d?.email || '').toLowerCase().trim();
+          if (
+            (dTid && relatedIds.some((r) => r.toLowerCase() === dTid)) ||
+            (resolvedOwnerEmail && dEm === resolvedOwnerEmail)
+          ) {
+            deleteDocToCloud('deleted_accounts', dSnap.id).catch(() => {});
+          }
+        });
+      })
+      .catch(() => {});
 
-    // 1. Grava no Firestore
-    await saveDocToCloud('tenants', tenantId, tenantUpdate, true).catch(() => false);
+    // 1. Grava no Firestore no tenant canônico e sincroniza aliases antigos para não haver sobrescrita
+    await saveDocToCloud('tenants', canonicalTenantId, tenantUpdate, true).catch(() => false);
+    for (const rid of relatedIds) {
+      if (rid && rid !== canonicalTenantId && rid !== 'tenant_drift_01') {
+        await saveDocToCloud('tenants', rid, { ...tenantUpdate, id: rid }, true).catch(() => false);
+      }
+    }
 
     // Se houve ativação / renovação, grava notificação de confirmação no Firestore
     if ((options.monthsToAdd && options.monthsToAdd > 0) || (options.customExpiresAt && !nextSuspended)) {
       const expStr = nextExpiresAt ? new Date(nextExpiresAt).toLocaleDateString('pt-BR') : '';
-      const notifId = `notif_pix_${tenantId}_${now}`;
+      const notifId = `notif_pix_${canonicalTenantId}_${now}`;
       const confirmNotice: AccountNotification = {
         id: notifId,
-        tenantId,
+        tenantId: canonicalTenantId,
         recipientEmail: tenantUpdate.ownerEmail,
         title: options.monthsToAdd
           ? `Pagamento Pix Validado (+${options.monthsToAdd} mês${options.monthsToAdd > 1 ? 'es' : ''})`
@@ -4815,17 +4868,30 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
 
     // 2. Grava na API Cloud do servidor
-    const srvAcc = await validateTenantAccountCloud(tenantId, currentUser.email, options).catch(() => null);
+    const srvAcc = await validateTenantAccountCloud(canonicalTenantId, currentUser.email, {
+      ...options,
+      ownerEmail: resolvedOwnerEmail || options.ownerEmail,
+      ownerName: resolvedOwnerName,
+      parkName: resolvedParkName,
+    }).catch(() => null);
 
     // 3. Atualiza lista local imediatamente preservando contagens e usuários existentes
     setMonitoredAccounts((prev) =>
       prev.map((acc) => {
-        if (acc.tenantId !== tenantId && !isSameTenantId(acc.tenantId, tenantId)) return acc;
+        const matches =
+          acc.tenantId === canonicalTenantId ||
+          acc.tenantId === tenantId ||
+          isSameTenantId(acc.tenantId, canonicalTenantId) ||
+          Boolean(acc.rawTenantIds && acc.rawTenantIds.includes(tenantId));
+        if (!matches) return acc;
         if (srvAcc) {
           return {
             ...acc,
             ...srvAcc,
             tenantId: acc.tenantId,
+            parkName: resolvedParkName || srvAcc.parkName || acc.parkName,
+            ownerName: resolvedOwnerName || srvAcc.ownerName || acc.ownerName,
+            ownerEmail: resolvedOwnerEmail || srvAcc.ownerEmail || acc.ownerEmail,
             active: nextActive,
             isSuspended: nextSuspended,
             planExpiresAt: nextExpiresAt || srvAcc.planExpiresAt,
@@ -4833,6 +4899,8 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             subscriptionStatus: nextStatus,
             lastPaymentAt: tenantUpdate.lastPaymentAt || srvAcc.lastPaymentAt || acc.lastPaymentAt,
             lastPaymentAmount: tenantUpdate.lastPaymentAmount || srvAcc.lastPaymentAmount || acc.lastPaymentAmount,
+            lastPaymentMethod: tenantUpdate.lastPaymentMethod || srvAcc.lastPaymentMethod || acc.lastPaymentMethod,
+            lastValidatedBy: tenantUpdate.lastValidatedBy || srvAcc.lastValidatedBy || acc.lastValidatedBy,
             vehiclesCount: Math.max(acc.vehiclesCount || 0, srvAcc.vehiclesCount || 0),
             rentalsCount: Math.max(acc.rentalsCount || 0, srvAcc.rentalsCount || 0),
             activeRentalsCount: Math.max(acc.activeRentalsCount || 0, srvAcc.activeRentalsCount || 0),
@@ -4843,6 +4911,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
         return {
           ...acc,
+          parkName: resolvedParkName || acc.parkName,
+          ownerName: resolvedOwnerName || acc.ownerName,
+          ownerEmail: resolvedOwnerEmail || acc.ownerEmail,
           active: nextActive,
           isSuspended: nextSuspended,
           planExpiresAt: nextExpiresAt,

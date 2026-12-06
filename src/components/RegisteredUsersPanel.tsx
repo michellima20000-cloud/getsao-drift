@@ -32,6 +32,7 @@ interface RegisteredUserEntry {
 interface RegisteredUsersPanelProps {
   accounts: MonitoredAccountSummary[];
   loading: boolean;
+  lastActivatedSignal?: { tenantId: string; ts: number } | null;
   onQuickRenew: (account: MonitoredAccountSummary, months?: number) => Promise<void>;
   onOpenValidateModal: (
     account: MonitoredAccountSummary,
@@ -55,6 +56,7 @@ function formatDatePtBr(ts?: number): string {
 export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
   accounts,
   loading,
+  lastActivatedSignal,
   onQuickRenew,
   onOpenValidateModal,
   onToggleSuspend,
@@ -68,63 +70,56 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  React.useEffect(() => {
+    if (lastActivatedSignal && filter === 'alerta') {
+      setFilter('todos');
+    }
+  }, [lastActivatedSignal, filter]);
+
   const allEntries = useMemo<RegisteredUserEntry[]>(() => {
     const dedup = new Map<string, RegisteredUserEntry>();
 
     accounts.forEach((acc) => {
-      const accountUsers: UserProfile[] = [];
-      if (Array.isArray(acc.users) && acc.users.length > 0) {
-        accountUsers.push(...acc.users);
+      const ownerEmail = (acc.ownerEmail || '').toLowerCase().trim();
+      if (!ownerEmail || isLegacyAliasEmail(ownerEmail)) return;
+
+      if (isSuperAdminEmail(ownerEmail)) return;
+
+      const canonicalTenantId = acc.tenantId || 'tenant_client';
+      const tenantKey = canonicalTenantId;
+
+      const adminUser = (Array.isArray(acc.users) ? acc.users.find((u: any) => u?.role === 'admin' && !isLegacyAliasEmail(u?.email)) : null) || {
+        id: `usr_${canonicalTenantId}`,
+        email: ownerEmail,
+        name: acc.ownerName || acc.parkName || 'Administrador',
+        role: 'admin',
+        tenantId: canonicalTenantId,
+        createdAt: acc.lastActivityAt || Date.now(),
+      };
+
+      const cleanAdminEmail = (adminUser.email || ownerEmail).toLowerCase().trim();
+      if (isLegacyAliasEmail(cleanAdminEmail)) return;
+
+      const candidate: RegisteredUserEntry = {
+        key: tenantKey,
+        user: { ...adminUser, email: cleanAdminEmail },
+        account: acc,
+        isMaster: false,
+      };
+
+      const existing = dedup.get(tenantKey);
+      if (!existing) {
+        dedup.set(tenantKey, candidate);
       } else {
-        if (acc.ownerEmail) {
-          accountUsers.push({
-            id: `usr_${acc.tenantId}`,
-            email: acc.ownerEmail,
-            name: acc.ownerName || acc.parkName || 'Administrador',
-            role: 'admin',
-            tenantId: acc.tenantId,
-            createdAt: acc.lastActivityAt || Date.now(),
-          });
-        }
-        if (Array.isArray(acc.operators)) {
-          accountUsers.push(...acc.operators);
+        const exScore = (existing.account.vehiclesCount || 0) + (existing.account.rentalsCount || 0);
+        const candScore = (acc.vehiclesCount || 0) + (acc.rentalsCount || 0);
+        if (candScore >= exScore) {
+          dedup.set(tenantKey, candidate);
         }
       }
-
-      accountUsers.forEach((u) => {
-        const cleanEmail = (u.email || '').toLowerCase().trim();
-        if (!cleanEmail || isLegacyAliasEmail(cleanEmail)) return;
-        const existing = dedup.get(cleanEmail);
-        const candidate: RegisteredUserEntry = {
-          key: cleanEmail,
-          user: { ...u, email: cleanEmail },
-          account: acc,
-          isMaster: isSuperAdminEmail(cleanEmail),
-        };
-        if (!existing) {
-          dedup.set(cleanEmail, candidate);
-        } else {
-          const existingCanonical =
-            existing.account.tenantId === 'tenant_drift_01' ||
-            existing.account.tenantId === 'tenant_adm_cledison_outlook_com';
-          const newCanonical =
-            acc.tenantId === 'tenant_drift_01' ||
-            acc.tenantId === 'tenant_adm_cledison_outlook_com';
-          if (
-            (newCanonical && !existingCanonical) ||
-            (u.role === 'admin' && existing.user.role !== 'admin')
-          ) {
-            dedup.set(cleanEmail, candidate);
-          }
-        }
-      });
     });
 
     return Array.from(dedup.values()).sort((a, b) => {
-      if (a.isMaster && !b.isMaster) return 1;
-      if (!a.isMaster && b.isMaster) return -1;
-      if (a.user.role === 'admin' && b.user.role !== 'admin') return -1;
-      if (a.user.role !== 'admin' && b.user.role === 'admin') return 1;
       const aExp = a.account.planExpiresAt || Number.MAX_SAFE_INTEGER;
       const bExp = b.account.planExpiresAt || Number.MAX_SAFE_INTEGER;
       return aExp - bExp;
@@ -197,6 +192,7 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
     setBusyKey(entry.key);
     try {
       await onQuickRenew(entry.account, 1);
+      if (filter === 'alerta') setFilter('todos');
       setConfirmRenewKey(null);
     } finally {
       setBusyKey(null);
@@ -269,15 +265,15 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold">
           <Clock size={10} />
-          Vence em {acc.daysRemaining}d
+          Ativa • {acc.daysRemaining}d
         </span>
       );
     }
     if (acc.daysRemaining <= 30) {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">
-          <Clock size={10} />
-          Faltam {acc.daysRemaining}d
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+          <CheckCircle2 size={10} />
+          Ativa ({acc.daysRemaining}d)
         </span>
       );
     }
@@ -406,12 +402,16 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
             const isConfirmingDelete = confirmDeleteKey === key;
             const isBusy = busyKey === key;
 
+            const isRecentlyActivated = lastActivatedSignal?.tenantId === account.tenantId;
+
             return (
               <div
                 key={key}
                 className={`rounded-xl border p-3 transition-all md:grid md:grid-cols-12 md:items-center md:gap-3 space-y-2.5 md:space-y-0 ${
                   isMaster
                     ? 'bg-[#0E1733] border-amber-500/35'
+                    : isRecentlyActivated && account.active && !account.isSuspended && (account.daysRemaining ?? 0) > 0
+                    ? 'bg-[#0B132B] border-emerald-400/80 shadow-[0_0_14px_rgba(16,185,129,0.2)]'
                     : account.isSuspended || (account.daysRemaining !== null && account.daysRemaining <= 0)
                     ? 'bg-[#0B132B] border-rose-500/35'
                     : account.daysRemaining !== null && account.daysRemaining <= 5
