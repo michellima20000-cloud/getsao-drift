@@ -1797,12 +1797,12 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         });
       }
 
-      // 2. Se o Firestore estiver operacional, busca apenas as 50 corridas mais recentes (limit 50)
+      // 2. Se o Firestore estiver operacional, busca todas as corridas recentes (limit 1000)
       if (!getIsFirestoreQuotaExceeded()) {
         const q = query(
           collection(db, 'corridas'),
           where('tenantId', '==', activeTenantKey),
-          limit(50)
+          limit(1000)
         );
         const snap = await getDocs(q);
         const cloudItems: Rental[] = [];
