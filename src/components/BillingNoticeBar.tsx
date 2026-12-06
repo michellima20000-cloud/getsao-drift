@@ -113,7 +113,7 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
   };
 
   const shouldShowBanner =
-    (daysRemaining !== null && daysRemaining <= 30) || unreadNotificationsCount > 0;
+    (daysRemaining !== null && daysRemaining <= 5) || unreadNotificationsCount > 0;
 
   const latestUnread = unreadNotices[0];
 
@@ -132,14 +132,6 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
         icon: <BellRing size={14} className="text-orange-400 animate-pulse shrink-0" />,
         text: `URGENTE: Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer (${formatDatePtBr(currentTenant.planExpiresAt)}). Pague via Pix para ativar!`,
         btn: 'bg-orange-500 hover:bg-orange-400 text-slate-950',
-      };
-    }
-    if (daysRemaining !== null && daysRemaining <= 30) {
-      return {
-        wrapper: 'bg-amber-950/85 border-b border-amber-500/35 text-amber-100',
-        icon: <Clock size={14} className="text-amber-400 shrink-0" />,
-        text: `Lembrete: Sua conta vence em ${daysRemaining} dias (${formatDatePtBr(currentTenant.planExpiresAt)}).`,
-        btn: 'bg-amber-400 hover:bg-amber-300 text-slate-950',
       };
     }
     if (latestUnread?.type === 'payment_confirmed') {
