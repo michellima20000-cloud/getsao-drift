@@ -13,7 +13,7 @@ export const BottomNav: React.FC = () => {
     return monitoredAccounts.filter(
       (acc) =>
         !isSuperAdminEmail(acc.ownerEmail) &&
-        (acc.isSuspended || (acc.daysRemaining !== null && acc.daysRemaining <= 30))
+        (acc.isSuspended || (acc.daysRemaining !== null && acc.daysRemaining <= 5))
     ).length;
   }, [isSuperAdmin, monitoredAccounts]);
 

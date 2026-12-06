@@ -145,7 +145,7 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
           acc.subscriptionStatus === 'pendente' ||
           !acc.planExpiresAt ||
           acc.daysRemaining === null ||
-          acc.daysRemaining <= 30;
+          acc.daysRemaining <= 5;
         if (hasAlert) alerta += 1;
       }
     });
@@ -174,7 +174,7 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
           account.subscriptionStatus === 'pendente' ||
           !account.planExpiresAt ||
           account.daysRemaining === null ||
-          account.daysRemaining <= 30;
+          account.daysRemaining <= 5;
         if (!isAlert) return false;
       }
 
@@ -266,14 +266,6 @@ export const RegisteredUsersPanel: React.FC<RegisteredUsersPanelProps> = ({
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold">
           <Clock size={10} />
           Ativa • {acc.daysRemaining}d
-        </span>
-      );
-    }
-    if (acc.daysRemaining <= 30) {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
-          <CheckCircle2 size={10} />
-          Ativa ({acc.daysRemaining}d)
         </span>
       );
     }

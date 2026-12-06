@@ -212,7 +212,7 @@ export const SuperAdminScreen: React.FC = () => {
         acc.daysRemaining === null
       ) {
         expiredOrBlockedCount += 1;
-      } else if (acc.daysRemaining <= 30) {
+      } else if (acc.daysRemaining <= 5) {
         expiringCount += 1;
         activeCount += 1;
       } else {
@@ -614,14 +614,6 @@ export const SuperAdminScreen: React.FC = () => {
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-500/20 text-orange-300 border border-orange-500/50 text-[10px] font-bold">
           <BellRing size={11} />
           Ativa • {acc.daysRemaining}d
-        </span>
-      );
-    }
-    if (acc.daysRemaining !== null && acc.daysRemaining <= 30) {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
-          <CheckCircle2 size={11} />
-          Ativa ({acc.daysRemaining}d)
         </span>
       );
     }

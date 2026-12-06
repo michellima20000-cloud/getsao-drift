@@ -366,8 +366,6 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
                           ? 'text-rose-400'
                           : daysRemaining <= 5
                           ? 'text-orange-400'
-                          : daysRemaining <= 30
-                          ? 'text-amber-300'
                           : 'text-emerald-400'
                       }`}
                     >
@@ -383,15 +381,13 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
                       ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                       : daysRemaining !== null && daysRemaining <= 5
                       ? 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
-                      : daysRemaining !== null && daysRemaining <= 30
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                       : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
                   }`}
                 >
                   {daysRemaining !== null && daysRemaining <= 0
                     ? 'Vencida'
-                    : daysRemaining !== null && daysRemaining <= 30
-                    ? 'Renovar em breve'
+                    : daysRemaining !== null && daysRemaining <= 5
+                    ? 'Renovar'
                     : 'Ativa'}
                 </span>
               </div>
@@ -458,7 +454,7 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
                     <Sparkles size={20} className="text-emerald-400 mx-auto mb-1.5" />
                     <p className="text-xs font-semibold text-slate-300">Tudo em dia!</p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Você receberá avisos aqui quando faltarem 30 dias e 5 dias para o vencimento.
+                      Você receberá avisos aqui quando faltarem 5 dias para o vencimento.
                     </p>
                   </div>
                 ) : (

@@ -386,7 +386,7 @@ function computeSubscriptionStatus(data: any): 'ativa' | 'vencendo' | 'expirada'
   const days = computeDaysRemaining(data?.planExpiresAt);
   if (days === null) return 'pendente';
   if (days <= 0) return 'expirada';
-  if (days <= 30) return 'vencendo';
+  if (days <= 5) return 'vencendo';
   return 'ativa';
 }
 

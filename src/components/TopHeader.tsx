@@ -98,8 +98,6 @@ export const TopHeader: React.FC<TopHeaderProps> = ({ onOpenNotifications }) => 
                 className={`relative p-1.5 rounded-lg border transition-all cursor-pointer ${
                   unreadNotificationsCount > 0 || (daysRemaining !== null && daysRemaining <= 5)
                     ? 'bg-orange-500/15 border-orange-500/45 text-orange-300 hover:bg-orange-500/25'
-                    : daysRemaining !== null && daysRemaining <= 30
-                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
                     : 'bg-[#141E38] border-slate-700/80 text-slate-300 hover:text-cyan-300'
                 }`}
               >

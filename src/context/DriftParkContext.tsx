@@ -151,7 +151,7 @@ function computeSubscriptionStatus(t: Partial<Tenant> | null | undefined): Subsc
   const days = computeDaysRemaining(t?.planExpiresAt);
   if (days === null) return 'pendente';
   if (days <= 0) return 'expirada';
-  if (days <= 30) return 'vencendo';
+  if (days <= 5) return 'vencendo';
   return 'ativa';
 }
 
