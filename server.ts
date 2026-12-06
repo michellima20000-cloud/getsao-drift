@@ -439,6 +439,22 @@ function evaluateTenantBillingNotices(tenantData: any): { changed: boolean; crea
   let changed = false;
   let created = 0;
 
+  // Remove qualquer notificação antiga com daysRemaining > 5 (ex: 18d, 30d)
+  if (Array.isArray(tenantData.notifications)) {
+    const cleanNotifs = tenantData.notifications.filter((n: any) => {
+      if (!n) return false;
+      const dr = n.daysRemaining;
+      if (dr !== undefined && dr !== null && Number.isFinite(Number(dr))) {
+        return Number(dr) <= 5 || Number(dr) <= 0;
+      }
+      return true;
+    });
+    if (cleanNotifs.length !== tenantData.notifications.length) {
+      tenantData.notifications = cleanNotifs;
+      changed = true;
+    }
+  }
+
   const nextStatus = computeSubscriptionStatus(tenantData);
   if (tenantData.subscriptionStatus !== nextStatus) {
     tenantData.subscriptionStatus = nextStatus;
@@ -1171,6 +1187,18 @@ app.post('/api/cloud/master/config', (req, res) => {
 
 app.get('/api/cloud/master/accounts', (_req, res) => {
   const accountsMap = new Map<string, any>();
+
+  // Garante que a conta do Cledson esteja sempre presente no painel master
+  clearDeletedAccount('tenant_adm_cledison_outlook_com', 'adm_cledison@outlook.com');
+  const cledsonId = 'tenant_adm_cledison_outlook_com';
+  if (!accountsMap.has(cledsonId)) {
+    const cledsonData = loadTenantData(cledsonId);
+    cledsonData.id = cledsonId;
+    if (!cledsonData.ownerEmail) cledsonData.ownerEmail = 'adm_cledison@outlook.com';
+    if (!cledsonData.ownerName) cledsonData.ownerName = 'Admcledison';
+    evaluateTenantBillingNotices(cledsonData);
+    accountsMap.set(cledsonId, buildAccountSummary(cledsonData));
+  }
 
   if (fs.existsSync(TENANTS_DIR)) {
     const files = fs.readdirSync(TENANTS_DIR);
