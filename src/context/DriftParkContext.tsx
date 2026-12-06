@@ -155,6 +155,38 @@ function computeSubscriptionStatus(t: Partial<Tenant> | null | undefined): Subsc
   return 'ativa';
 }
 
+function isObsoleteBillingNotice(
+  n: Partial<AccountNotification> | null | undefined,
+  currentPlanExpiresAt?: number
+): boolean {
+  if (!n) return true;
+  const idStr = String(n.id || '');
+  // Qualquer aviso antigo de 30 dias / > 5 dias é obsoleto
+  if (n.type === 'warning_30d' || idStr.includes('_30d_')) return true;
+
+  const isAutoExpiryNotice =
+    n.type === 'warning_5d' || n.type === 'expired' || n.createdBy === 'sistema';
+
+  if (isAutoExpiryNotice) {
+    if (n.daysRemaining !== undefined && n.daysRemaining !== null && Number.isFinite(Number(n.daysRemaining))) {
+      if (Number(n.daysRemaining) > 5) return true;
+    }
+    if (currentPlanExpiresAt) {
+      const currentDays = computeDaysRemaining(currentPlanExpiresAt);
+      if (currentDays !== null && currentDays > 5) return true;
+      if (
+        n.expiresAt &&
+        Number(n.expiresAt) !== Number(currentPlanExpiresAt) &&
+        currentDays !== null &&
+        currentDays > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 interface DriftParkContextType {
   currentUser: UserProfile | null;
   isSuperAdmin: boolean;
@@ -4024,12 +4056,23 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
   };
 
   // =========================================================================
-  // 8. ADMINISTRADOR SUPREMO & SISTEMA DE NOTIFICAÇÕES DE VENCIMENTO (30d / 5d)
+  // 8. ADMINISTRADOR SUPREMO & SISTEMA DE NOTIFICAÇÕES DE VENCIMENTO (5 DIAS)
   // =========================================================================
   const unreadNotificationsCount = React.useMemo(
-    () => accountNotifications.filter((n) => n && !n.read).length,
-    [accountNotifications]
+    () =>
+      accountNotifications.filter(
+        (n) => n && !n.read && !isObsoleteBillingNotice(n, currentTenant?.planExpiresAt)
+      ).length,
+    [accountNotifications, currentTenant?.planExpiresAt]
   );
+
+  // Remove imediatamente qualquer aviso obsoleto (ex: 30d/18d) quando a validade muda
+  useEffect(() => {
+    setAccountNotifications((prev) => {
+      const cleaned = prev.filter((n) => !isObsoleteBillingNotice(n, currentTenant?.planExpiresAt));
+      return cleaned.length === prev.length ? prev : cleaned;
+    });
+  }, [currentTenant?.planExpiresAt, activeTenantKey]);
 
   // Carrega configurações de cobrança Pix e avisos do tenant atual + listener em tempo real
   useEffect(() => {
@@ -4061,6 +4104,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
           setMasterBillingConfig((prev) => ({ ...prev, ...apiNoticesRes.config }));
         }
 
+        const effectiveExpiresAt =
+          apiNoticesRes?.subscription?.planExpiresAt || currentTenant?.planExpiresAt;
+
         if (apiNoticesRes?.subscription && !isSuperAdmin) {
           const sub = apiNoticesRes.subscription;
           setAllTenants((prev) =>
@@ -4081,9 +4127,13 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         if (apiNoticesRes?.notifications && apiNoticesRes.notifications.length > 0 && !isSuperAdmin) {
           setAccountNotifications((prev) => {
             const map = new Map<string, AccountNotification>();
-            prev.forEach((n) => n && n.id && map.set(n.id, n));
+            prev.forEach((n) => {
+              if (n && n.id && !isObsoleteBillingNotice(n, effectiveExpiresAt)) {
+                map.set(n.id, n);
+              }
+            });
             apiNoticesRes.notifications.forEach((n) => {
-              if (n && n.id) {
+              if (n && n.id && !isObsoleteBillingNotice(n, effectiveExpiresAt)) {
                 const existing = map.get(n.id);
                 map.set(n.id, existing ? { ...n, read: existing.read || n.read } : n);
               }
@@ -4111,33 +4161,40 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             const fsList: AccountNotification[] = [];
             snap.forEach((dSnap) => {
               const d = dSnap.data();
-              if (d) {
-                fsList.push({
-                  id: dSnap.id || d.id,
-                  tenantId: d.tenantId || activeTenantKey,
-                  recipientEmail: d.recipientEmail,
-                  title: d.title || 'Aviso do Sistema',
-                  message: d.message || '',
-                  type: d.type || 'manual_billing',
-                  daysRemaining: d.daysRemaining,
-                  expiresAt: d.expiresAt,
-                  read: Boolean(d.read),
-                  createdAt: d.createdAt || Date.now(),
-                  createdBy: d.createdBy || 'sistema',
-                });
+              if (!d) return;
+              const notifObj: AccountNotification = {
+                id: dSnap.id || d.id,
+                tenantId: d.tenantId || activeTenantKey,
+                recipientEmail: d.recipientEmail,
+                title: d.title || 'Aviso do Sistema',
+                message: d.message || '',
+                type: d.type || 'manual_billing',
+                daysRemaining: d.daysRemaining,
+                expiresAt: d.expiresAt,
+                read: Boolean(d.read),
+                createdAt: d.createdAt || Date.now(),
+                createdBy: d.createdBy || 'sistema',
+              };
+              if (isObsoleteBillingNotice(notifObj, currentTenant?.planExpiresAt)) {
+                // Limpa avisos antigos (ex: 30d/18d) gravados anteriormente no Firestore
+                deleteDocToCloud('notifications', dSnap.id).catch(() => {});
+                return;
               }
+              fsList.push(notifObj);
             });
-            if (fsList.length > 0) {
-              setAccountNotifications((prev) => {
-                const map = new Map<string, AccountNotification>();
-                prev.forEach((n) => n && n.id && map.set(n.id, n));
-                fsList.forEach((n) => {
-                  const existing = map.get(n.id);
-                  map.set(n.id, existing ? { ...n, read: existing.read || n.read } : n);
-                });
-                return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            setAccountNotifications((prev) => {
+              const map = new Map<string, AccountNotification>();
+              prev.forEach((n) => {
+                if (n && n.id && !isObsoleteBillingNotice(n, currentTenant?.planExpiresAt)) {
+                  map.set(n.id, n);
+                }
               });
-            }
+              fsList.forEach((n) => {
+                const existing = map.get(n.id);
+                map.set(n.id, existing ? { ...n, read: existing.read || n.read } : n);
+              });
+              return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            });
           },
           (err) => {
             handleFirestoreError(err, OperationType.LIST, 'notifications');
@@ -4150,15 +4207,15 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       cancelled = true;
       unsubNotif();
     };
-  }, [activeTenantKey, currentUser?.id, isSuperAdmin]);
+  }, [activeTenantKey, currentUser?.id, isSuperAdmin, currentTenant?.planExpiresAt]);
 
-  // Verificação automática de 30 dias e 5 dias antes do vencimento para a conta atual
+  // Verificação automática exclusivamente quando faltarem 5 dias (ou vencida) para a conta atual
   useEffect(() => {
     if (!currentUser || isSuperAdmin || !currentTenant?.planExpiresAt) return;
     const expiresAt = Number(currentTenant.planExpiresAt);
     if (!expiresAt) return;
     const daysRemaining = computeDaysRemaining(expiresAt);
-    if (daysRemaining === null || daysRemaining > 30) return;
+    if (daysRemaining === null || daysRemaining > 5) return;
 
     const dateStr = new Date(expiresAt).toLocaleDateString('pt-BR');
     const pixHint = masterBillingConfig.pixKey
@@ -4166,7 +4223,7 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       : ' Faça o pagamento via Pix e envie ao administrador para renovar por +1 mês.';
 
     let notifId = '';
-    let type: AccountNotification['type'] = 'warning_30d';
+    let type: AccountNotification['type'] = 'warning_5d';
     let title = '';
     let message = '';
 
@@ -4175,18 +4232,14 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       type = 'expired';
       title = 'Assinatura Vencida — Renovação Necessária';
       message = `Sua assinatura do Drift Park venceu em ${dateStr}.${pixHint}`;
-    } else if (daysRemaining <= 5) {
+    } else {
       notifId = `notif_${activeTenantKey}_5d_${expiresAt}`;
       type = 'warning_5d';
-      title = `URGENTE: Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer!`;
-      message = `Sua assinatura vence em ${dateStr}. Lembre-se de fazer o pagamento via Pix para continuar com a conta ativa.${pixHint}`;
-    } else {
-      notifId = `notif_${activeTenantKey}_30d_${expiresAt}`;
-      type = 'warning_30d';
-      title = `Aviso de Vencimento: Faltam ${daysRemaining} dias`;
-      message = `Sua conta do Drift Park vence em ${dateStr} (faltam ${daysRemaining} dias). Programe seu pagamento via Pix.${pixHint}`;
+      title = `Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para o vencimento`;
+      message = `Sua assinatura do Drift Park vence em ${dateStr}. Faça o pagamento via Pix para manter sua conta ativa.${pixHint}`;
     }
 
+    const dispatchKey = `driftpark_notified_${notifId}`;
     setAccountNotifications((prev) => {
       if (prev.some((n) => n.id === notifId)) return prev;
       const autoNotice: AccountNotification = {
@@ -4203,6 +4256,18 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         createdBy: 'sistema',
       };
       saveDocToCloud('notifications', notifId, autoNotice, false).catch(() => {});
+
+      // Disparo único de notificação ao atingir a janela de 5 dias
+      try {
+        if (!safeGetItem(dispatchKey)) {
+          safeSetItem(dispatchKey, String(Date.now()));
+          playTone('alert');
+          if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+            new Notification(title, { body: message });
+          }
+        }
+      } catch {}
+
       return [autoNotice, ...prev];
     });
   }, [currentTenant?.planExpiresAt, activeTenantKey, currentUser?.email, isSuperAdmin, masterBillingConfig.pixKey]);
@@ -4355,7 +4420,9 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
             operators: cleanOps,
             operatorsCount: cleanOps.length,
             users: cleanUsers,
-            notifications: Array.isArray(srvAcc.notifications) ? [...srvAcc.notifications] : [],
+            notifications: Array.isArray(srvAcc.notifications)
+              ? srvAcc.notifications.filter((n) => !isObsoleteBillingNotice(n, srvAcc.planExpiresAt))
+              : [],
           });
           addRawTenantId(acc, srvAcc.tenantId);
           if (srvAcc.lastActivityAt) {
@@ -4532,29 +4599,31 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
         }
       });
 
-      // 6. Merge notifications
+      // 6. Merge notifications (ignora avisos antigos de 30d/18d e limpa do Firestore)
       snapNotifs?.forEach((dSnap) => {
         const d = dSnap.data();
         if (!d || !d.tenantId) return;
         const tKey = normTenantKey(d.tenantId);
         const acc = accountsMap.get(tKey);
-        if (acc) {
-          const notif: AccountNotification = {
-            id: dSnap.id || d.id,
-            tenantId: tKey,
-            recipientEmail: d.recipientEmail,
-            title: d.title || 'Aviso',
-            message: d.message || '',
-            type: d.type || 'manual_billing',
-            daysRemaining: d.daysRemaining,
-            expiresAt: d.expiresAt,
-            read: Boolean(d.read),
-            createdAt: d.createdAt || Date.now(),
-            createdBy: d.createdBy || 'sistema',
-          };
-          if (!acc.notifications.some((n) => n.id === notif.id)) {
-            acc.notifications.push(notif);
-          }
+        const notif: AccountNotification = {
+          id: dSnap.id || d.id,
+          tenantId: tKey,
+          recipientEmail: d.recipientEmail,
+          title: d.title || 'Aviso',
+          message: d.message || '',
+          type: d.type || 'manual_billing',
+          daysRemaining: d.daysRemaining,
+          expiresAt: d.expiresAt,
+          read: Boolean(d.read),
+          createdAt: d.createdAt || Date.now(),
+          createdBy: d.createdBy || 'sistema',
+        };
+        if (isObsoleteBillingNotice(notif, acc?.planExpiresAt)) {
+          deleteDocToCloud('notifications', dSnap.id).catch(() => {});
+          return;
+        }
+        if (acc && !acc.notifications.some((n) => n.id === notif.id)) {
+          acc.notifications.push(notif);
         }
       });
 
@@ -4843,8 +4912,29 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
       }
     }
 
-    // Se houve ativação / renovação, grava notificação de confirmação no Firestore
+    // Se houve ativação / renovação, limpa avisos antigos de vencimento e grava confirmação no Firestore
     if ((options.monthsToAdd && options.monthsToAdd > 0) || (options.customExpiresAt && !nextSuspended)) {
+      const nextDays = computeDaysRemaining(nextExpiresAt);
+      if (nextDays !== null && nextDays > 5) {
+        getDocs(query(collection(db, 'notifications'), where('tenantId', '==', canonicalTenantId)))
+          .then((snap) => {
+            snap.forEach((dSnap) => {
+              const d = dSnap.data();
+              if (
+                d?.type === 'warning_30d' ||
+                d?.type === 'warning_5d' ||
+                d?.type === 'expired' ||
+                dSnap.id.includes('_30d_') ||
+                dSnap.id.includes('_5d_') ||
+                dSnap.id.includes('_expired_')
+              ) {
+                deleteDocToCloud('notifications', dSnap.id).catch(() => {});
+              }
+            });
+          })
+          .catch(() => {});
+      }
+
       const expStr = nextExpiresAt ? new Date(nextExpiresAt).toLocaleDateString('pt-BR') : '';
       const notifId = `notif_pix_${canonicalTenantId}_${now}`;
       const confirmNotice: AccountNotification = {
@@ -4986,24 +5076,19 @@ export const DriftParkProvider: React.FC<{ children: ReactNode }> = ({ children 
     for (const acc of monitoredAccounts) {
       if (isSuperAdminEmail(acc.ownerEmail) || !acc.planExpiresAt) continue;
       const days = computeDaysRemaining(acc.planExpiresAt);
-      if (days === null || days > 30) continue;
+      if (days === null || days > 5) continue;
       const dateStr = new Date(acc.planExpiresAt).toLocaleDateString('pt-BR');
 
-      let type: AccountNotification['type'] = 'warning_30d';
-      let idSuffix = '30d';
-      let title = `Aviso de Vencimento: Faltam ${days} dias`;
-      let message = `Sua assinatura do Drift Park vence em ${dateStr} (faltam ${days} dias). Programe o pagamento via Pix para manter sua conta ativa.${pixHint}`;
+      let type: AccountNotification['type'] = 'warning_5d';
+      let idSuffix = '5d';
+      let title = `Faltam ${days} dia${days === 1 ? '' : 's'} para o vencimento`;
+      let message = `Sua conta vence em ${dateStr} (faltam apenas ${days} dia${days === 1 ? '' : 's'}). Lembre-se de fazer o pagamento via Pix para ativar mais 1 mês.${pixHint}`;
 
       if (days <= 0) {
         type = 'expired';
         idSuffix = 'expired';
         title = 'Assinatura Vencida — Renovação Necessária';
         message = `Sua assinatura venceu em ${dateStr}.${pixHint} Após o Pix, sua conta será reativada por +1 mês.`;
-      } else if (days <= 5) {
-        type = 'warning_5d';
-        idSuffix = '5d';
-        title = `URGENTE: Faltam ${days} dia${days === 1 ? '' : 's'} para vencer!`;
-        message = `Sua conta vence em ${dateStr} (faltam apenas ${days} dia${days === 1 ? '' : 's'}). Lembre-se de fazer o pagamento via Pix para ativar mais 1 mês.${pixHint}`;
       }
 
       const deterministicId = `notif_${acc.tenantId}_${idSuffix}_${acc.planExpiresAt}`;

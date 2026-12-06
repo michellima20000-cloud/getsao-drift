@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useDriftPark } from '../context/DriftParkContext';
 import {
   BellRing,
@@ -8,7 +8,6 @@ import {
   Check,
   X,
   Clock,
-  CheckCircle2,
   Ban,
   RefreshCw,
   LogOut,
@@ -66,7 +65,6 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
   } = useDriftPark();
 
   const [copiedPix, setCopiedPix] = useState(false);
-  const [urgentModalOpen, setUrgentModalOpen] = useState(false);
 
   const daysRemaining = useMemo(() => {
     if (!currentTenant?.planExpiresAt) return null;
@@ -74,32 +72,37 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
     return Math.ceil(diff / (24 * 60 * 60 * 1000));
   }, [currentTenant?.planExpiresAt]);
 
+  const visibleNotifications = useMemo(
+    () =>
+      accountNotifications.filter((n) => {
+        if (!n) return false;
+        if (n.type === 'warning_30d' || String(n.id || '').includes('_30d_')) return false;
+        if (
+          (n.type === 'warning_5d' || n.type === 'expired' || n.createdBy === 'sistema') &&
+          daysRemaining !== null &&
+          daysRemaining > 5
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [accountNotifications, daysRemaining]
+  );
+
   const unreadNotices = useMemo(
-    () => accountNotifications.filter((n) => n && !n.read),
-    [accountNotifications]
+    () => visibleNotifications.filter((n) => !n.read),
+    [visibleNotifications]
+  );
+
+  const unreadBillingAlert = useMemo(
+    () =>
+      unreadNotices.find(
+        (n) => n.type === 'warning_5d' || n.type === 'expired' || n.type === 'manual_billing'
+      ),
+    [unreadNotices]
   );
 
   const isSuspended = Boolean(currentTenant?.isSuspended || currentTenant?.active === false);
-
-  // Urgent reminder modal (once per session when <=5 days remaining or urgent unread notice)
-  useEffect(() => {
-    if (!currentUser || isSuperAdmin || isSuspended) return;
-
-    const hasUrgentUnread = unreadNotices.some(
-      (n) => n.type === 'warning_5d' || n.type === 'expired' || n.type === 'manual_billing'
-    );
-    const isUrgentWindow = daysRemaining !== null && daysRemaining <= 5;
-    if (!isUrgentWindow && !hasUrgentUnread) return;
-
-    const sessionKey = `driftpark_urgent_popup_${currentTenant?.id || 'default'}_${currentTenant?.planExpiresAt || 'none'}`;
-    try {
-      if (sessionStorage.getItem(sessionKey) === 'shown') return;
-      sessionStorage.setItem(sessionKey, 'shown');
-      setUrgentModalOpen(true);
-    } catch {
-      setUrgentModalOpen(true);
-    }
-  }, [currentUser?.id, isSuperAdmin, isSuspended, daysRemaining, unreadNotices.length, currentTenant?.id, currentTenant?.planExpiresAt]);
 
   if (!currentUser || isSuperAdmin) {
     return null;
@@ -112,10 +115,12 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
     setTimeout(() => setCopiedPix(false), 2500);
   };
 
+  // Exibe aviso apenas quando faltam <= 5 dias (e ainda há notificação não lida) ou quando vencida
   const shouldShowBanner =
-    (daysRemaining !== null && daysRemaining <= 5) || unreadNotificationsCount > 0;
-
-  const latestUnread = unreadNotices[0];
+    !isSuspended &&
+    ((daysRemaining !== null && daysRemaining <= 0) ||
+      (daysRemaining !== null && daysRemaining <= 5 && Boolean(unreadBillingAlert)) ||
+      unreadBillingAlert?.type === 'manual_billing');
 
   const getBannerStyle = () => {
     if (daysRemaining !== null && daysRemaining <= 0) {
@@ -130,22 +135,14 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
       return {
         wrapper: 'bg-orange-950/90 border-b border-orange-500/45 text-orange-100',
         icon: <BellRing size={14} className="text-orange-400 animate-pulse shrink-0" />,
-        text: `URGENTE: Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer (${formatDatePtBr(currentTenant.planExpiresAt)}). Pague via Pix para ativar!`,
+        text: `Faltam ${daysRemaining} dia${daysRemaining === 1 ? '' : 's'} para vencer (${formatDatePtBr(currentTenant.planExpiresAt)}). Pague via Pix para renovar.`,
         btn: 'bg-orange-500 hover:bg-orange-400 text-slate-950',
-      };
-    }
-    if (latestUnread?.type === 'payment_confirmed') {
-      return {
-        wrapper: 'bg-emerald-950/85 border-b border-emerald-500/35 text-emerald-100',
-        icon: <CheckCircle2 size={14} className="text-emerald-400 shrink-0" />,
-        text: latestUnread.title,
-        btn: 'bg-emerald-500 hover:bg-emerald-400 text-slate-950',
       };
     }
     return {
       wrapper: 'bg-cyan-950/85 border-b border-cyan-500/35 text-cyan-100',
       icon: <BellRing size={14} className="text-cyan-400 shrink-0" />,
-      text: latestUnread?.title || `Você tem ${unreadNotificationsCount} aviso(s) do sistema.`,
+      text: unreadBillingAlert?.title || `Você tem ${unreadNotificationsCount} aviso(s) do sistema.`,
       btn: 'bg-cyan-400 hover:bg-cyan-300 text-slate-950',
     };
   };
@@ -154,20 +151,37 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
 
   return (
     <>
-      {/* Top Warning Banner */}
+      {/* Disparo único de notificação quando faltarem <= 5 dias */}
       {shouldShowBanner && (
         <div className={`px-3 py-2 text-[11px] flex items-center justify-between gap-2 z-30 ${banner.wrapper}`}>
           <div className="flex items-center gap-2 min-w-0 flex-1">
             {banner.icon}
             <span className="font-semibold truncate">{banner.text}</span>
           </div>
-          <button
-            type="button"
-            onClick={onOpenInbox}
-            className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wide shrink-0 cursor-pointer transition-colors ${banner.btn}`}
-          >
-            Pagar Pix / Avisos
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (unreadBillingAlert) {
+                  markAccountNotificationRead(unreadBillingAlert.id);
+                }
+                onOpenInbox();
+              }}
+              className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wide cursor-pointer transition-colors ${banner.btn}`}
+            >
+              Pagar Pix / Avisos
+            </button>
+            {unreadBillingAlert && (daysRemaining === null || daysRemaining > 0) && (
+              <button
+                type="button"
+                onClick={() => markAccountNotificationRead(unreadBillingAlert.id)}
+                title="Dispensar aviso"
+                className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -237,91 +251,6 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
               >
                 <LogOut size={14} />
                 <span>Sair</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Urgent 5-day Reminder Modal (on login/open once per session) */}
-      {urgentModalOpen && !isSuspended && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#0F172A] border border-orange-500/50 rounded-2xl p-5 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-xl bg-orange-500/20 border border-orange-500/40 text-orange-400 flex items-center justify-center shrink-0">
-                  <BellRing size={20} className="animate-pulse" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-black text-white">
-                    {daysRemaining !== null && daysRemaining <= 0
-                      ? 'Assinatura Vencida'
-                      : `Atenção: Faltam ${daysRemaining ?? 5} dia(s) para vencer!`}
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Vencimento: {formatDatePtBr(currentTenant?.planExpiresAt)}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setUrgentModalOpen(false)}
-                className="text-slate-400 hover:text-white p-1"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <p className="text-xs text-slate-200 leading-relaxed">
-              {latestUnread?.message ||
-                'Sua conta do Drift Park está perto do vencimento. Lembre-se de fazer o pagamento via Pix para que o administrador ative mais 1 mês sem interrupção.'}
-            </p>
-
-            {masterBillingConfig.pixKey && (
-              <div className="bg-[#0B132B] border border-emerald-500/35 rounded-xl p-3 space-y-2">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-bold text-emerald-400 flex items-center gap-1">
-                    <QrCode size={13} /> Chave Pix para Renovação
-                  </span>
-                  <span className="font-black text-white">
-                    {formatCurrency(masterBillingConfig.defaultMonthlyPrice)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 bg-[#141E38] border border-slate-700 rounded-lg px-2.5 py-2">
-                  <span className="text-xs font-mono text-emerald-300 truncate">{masterBillingConfig.pixKey}</span>
-                  <button
-                    type="button"
-                    onClick={handleCopyPix}
-                    className="px-2.5 py-1 rounded bg-emerald-500 text-slate-950 text-[10px] font-black flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    {copiedPix ? <Check size={11} /> : <Copy size={11} />}
-                    <span>{copiedPix ? 'Copiada!' : 'Copiar'}</span>
-                  </button>
-                </div>
-                <div className="text-[10px] text-slate-400">
-                  Favorecido: {masterBillingConfig.pixReceiverName || 'Michel Lima'}
-                  {masterBillingConfig.customReminderNote ? ` • ${masterBillingConfig.customReminderNote}` : ''}
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setUrgentModalOpen(false);
-                  onOpenInbox();
-                }}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
-              >
-                Ver Todos os Avisos
-              </button>
-              <button
-                type="button"
-                onClick={() => setUrgentModalOpen(false)}
-                className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-black cursor-pointer"
-              >
-                Entendi
               </button>
             </div>
           </div>
@@ -435,7 +364,7 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Notificações ({accountNotifications.length})
+                    Notificações ({visibleNotifications.length})
                   </span>
                   {unreadNotificationsCount > 0 && (
                     <button
@@ -449,7 +378,7 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
                   )}
                 </div>
 
-                {accountNotifications.length === 0 ? (
+                {visibleNotifications.length === 0 ? (
                   <div className="bg-[#0B132B] border border-slate-800 rounded-xl p-5 text-center">
                     <Sparkles size={20} className="text-emerald-400 mx-auto mb-1.5" />
                     <p className="text-xs font-semibold text-slate-300">Tudo em dia!</p>
@@ -458,7 +387,7 @@ export const BillingNoticeBar: React.FC<BillingNoticeBarProps> = ({
                     </p>
                   </div>
                 ) : (
-                  accountNotifications.map((n) => (
+                  visibleNotifications.map((n) => (
                     <div
                       key={n.id}
                       className={`rounded-xl p-3 border text-xs transition-all ${

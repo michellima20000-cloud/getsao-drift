@@ -314,7 +314,7 @@ export const SuperAdminScreen: React.FC = () => {
     try {
       const sent = await runExpirationWarningsSweep();
       if (sent > 0) {
-        showToast('success', `${sent} aviso(s) de vencimento (30d / 5d) enviado(s) com sucesso!`);
+        showToast('success', `${sent} aviso(s) de vencimento (5 dias) enviado(s) com sucesso!`);
       } else {
         showToast('info', 'Verificação concluída. Nenhuma conta nova precisava de alerta neste momento.');
       }
@@ -428,7 +428,7 @@ export const SuperAdminScreen: React.FC = () => {
     } else if (days !== null && days <= 5) {
       applyNoticePreset(acc, 'warning_5d', pixInfo);
     } else {
-      applyNoticePreset(acc, 'warning_30d', pixInfo);
+      applyNoticePreset(acc, 'manual_billing', pixInfo);
     }
   };
 
@@ -446,15 +446,10 @@ export const SuperAdminScreen: React.FC = () => {
     const days = acc.daysRemaining;
 
     setNotifyType(presetType);
-    if (presetType === 'warning_30d') {
-      setNotifyTitle(`Aviso de Vencimento (${days !== null && days > 0 ? `faltam ${days} dias` : '30 dias'})`);
+    if (presetType === 'warning_5d') {
+      setNotifyTitle(`Faltam ${days !== null && days > 0 ? days : 5} dia(s) para o vencimento`);
       setNotifyMessage(
-        `Olá ${acc.ownerName || acc.parkName}! Sua assinatura do Drift Park vence em ${expStr}. Já estamos avisando com antecedência para você programar o pagamento via Pix e manter sua pista ativa.${pixInfo}`
-      );
-    } else if (presetType === 'warning_5d') {
-      setNotifyTitle(`URGENTE: Faltam ${days !== null && days > 0 ? days : 5} dias para vencer!`);
-      setNotifyMessage(
-        `Atenção ${acc.ownerName || acc.parkName}! Sua conta está muito perto do vencimento (${expStr}). Lembre-se de fazer o pagamento via Pix agora para que o administrador ative sua conta por mais 1 mês.${pixInfo}`
+        `Atenção ${acc.ownerName || acc.parkName}! Sua conta vence em ${expStr}. Lembre-se de fazer o pagamento via Pix para continuar utilizando o sistema sem interrupção.${pixInfo}`
       );
     } else if (presetType === 'expired') {
       setNotifyTitle('Assinatura Vencida — Faça o Pix para Ativar');
@@ -647,7 +642,7 @@ export const SuperAdminScreen: React.FC = () => {
                 {currentUser?.name || 'Michel Lima'} • <span className="text-amber-300 font-medium">{currentUser?.email}</span>
               </p>
               <p className="text-[10px] text-slate-400 mt-0.5">
-                Monitoramento global de contas ativas, validação Pix (+1 mês) e avisos automáticos de 30 e 5 dias.
+                Monitoramento global de contas ativas, validação Pix (+1 mês) e aviso automático faltando 5 dias.
               </p>
             </div>
           </div>
@@ -682,7 +677,7 @@ export const SuperAdminScreen: React.FC = () => {
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-bold text-amber-300 transition-all cursor-pointer disabled:opacity-60"
           >
             {sweeping ? <Loader2 size={13} className="animate-spin" /> : <BellRing size={13} />}
-            <span>Verificar Vencimentos (30d / 5d)</span>
+            <span>Verificar Vencimentos (5d)</span>
           </button>
 
           <button
@@ -745,7 +740,7 @@ export const SuperAdminScreen: React.FC = () => {
           </div>
 
           <p className="text-[11px] text-slate-400">
-            Esta chave Pix aparece nos avisos de 30 dias e 5 dias antes do vencimento para que os donos de pista paguem e você valide a conta.
+            Esta chave Pix aparece na notificação automática faltando 5 dias para o vencimento para que os donos de pista paguem e você valide a conta.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -839,7 +834,7 @@ export const SuperAdminScreen: React.FC = () => {
 
         <div className="bg-[#111936] border border-amber-500/25 rounded-xl p-3">
           <div className="flex items-center justify-between text-[10px] font-bold uppercase text-slate-400">
-            <span>Vencendo (30d/5d)</span>
+            <span>Vencendo (≤5d)</span>
             <BellRing size={14} className="text-amber-400" />
           </div>
           <div className="text-xl font-black text-amber-300 mt-1">{kpis.expiringCount}</div>
@@ -933,7 +928,7 @@ export const SuperAdminScreen: React.FC = () => {
             [
               { id: 'todas', label: `Todas (${monitoredAccounts.length})` },
               { id: 'ativas', label: 'Ativas' },
-              { id: 'vencendo', label: `Vencendo 30d/5d (${kpis.expiringCount})` },
+              { id: 'vencendo', label: `Vencendo ≤5d (${kpis.expiringCount})` },
               { id: 'vencidas', label: `Vencidas / Bloq. (${kpis.expiredOrBlockedCount})` },
             ] as const
           ).map((tab) => (
@@ -988,9 +983,7 @@ export const SuperAdminScreen: React.FC = () => {
                     ? 'border-rose-500/40'
                     : acc.daysRemaining !== null && acc.daysRemaining <= 5
                     ? 'border-orange-500/50'
-                    : acc.daysRemaining !== null && acc.daysRemaining <= 30
-                    ? 'border-emerald-500/35'
-                    : 'border-[#1C2541]'
+                    : 'border-emerald-500/35'
                 }`}
               >
                 {/* Top Row: Park + Owner + Status */}
@@ -1062,8 +1055,6 @@ export const SuperAdminScreen: React.FC = () => {
                                 ? 'text-rose-400'
                                 : acc.daysRemaining <= 5
                                 ? 'text-orange-400'
-                                : acc.daysRemaining <= 30
-                                ? 'text-amber-300'
                                 : 'text-emerald-400'
                             }`}
                           >
@@ -1415,7 +1406,7 @@ export const SuperAdminScreen: React.FC = () => {
                     </div>
                   )}
                   <div className="text-[10px] text-slate-400 pt-0.5 border-t border-emerald-500/20">
-                    Avisos automáticos serão disparados faltando 30 dias e 5 dias antes do vencimento.
+                    Notificação automática será disparada quando faltarem 5 dias para o vencimento.
                   </div>
                 </div>
 
@@ -1437,7 +1428,7 @@ export const SuperAdminScreen: React.FC = () => {
               <div className="space-y-2.5">
                 <div>
                   <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1.5">
-                    Atalhos Rápidos (útil para testar alertas 30d e 5d)
+                    Atalhos Rápidos (útil para testar alerta de 5d)
                   </label>
                   <div className="grid grid-cols-3 gap-1.5">
                     <button
@@ -1550,17 +1541,6 @@ export const SuperAdminScreen: React.FC = () => {
               <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
-                  onClick={() => applyNoticePreset(notifyTarget, 'warning_30d')}
-                  className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer ${
-                    notifyType === 'warning_30d'
-                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
-                      : 'bg-[#0B132B] border-slate-800 text-slate-300'
-                  }`}
-                >
-                  Aviso 30 dias
-                </button>
-                <button
-                  type="button"
                   onClick={() => applyNoticePreset(notifyTarget, 'warning_5d')}
                   className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer ${
                     notifyType === 'warning_5d'
@@ -1569,6 +1549,17 @@ export const SuperAdminScreen: React.FC = () => {
                   }`}
                 >
                   Urgente 5 dias
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyNoticePreset(notifyTarget, 'manual_billing')}
+                  className={`py-1.5 px-2 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                    notifyType === 'manual_billing'
+                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                      : 'bg-[#0B132B] border-slate-800 text-slate-300'
+                  }`}
+                >
+                  Lembrete Pix
                 </button>
                 <button
                   type="button"

@@ -439,13 +439,24 @@ function evaluateTenantBillingNotices(tenantData: any): { changed: boolean; crea
   let changed = false;
   let created = 0;
 
-  // Remove qualquer notificação antiga com daysRemaining > 5 (ex: 18d, 30d)
+  const currentDaysRemaining = computeDaysRemaining(tenantData.planExpiresAt);
+
+  // Remove qualquer notificação antiga de 30d/18d ou avisos de vencimento vencidos quando faltam > 5 dias
   if (Array.isArray(tenantData.notifications)) {
     const cleanNotifs = tenantData.notifications.filter((n: any) => {
       if (!n) return false;
-      const dr = n.daysRemaining;
-      if (dr !== undefined && dr !== null && Number.isFinite(Number(dr))) {
-        return Number(dr) <= 5 || Number(dr) <= 0;
+      const idStr = String(n.id || '');
+      if (n.type === 'warning_30d' || idStr.includes('_30d_')) return false;
+      const isAutoExpiry =
+        n.type === 'warning_5d' || n.type === 'expired' || n.createdBy === 'sistema';
+      if (isAutoExpiry) {
+        const dr = n.daysRemaining;
+        if (dr !== undefined && dr !== null && Number.isFinite(Number(dr)) && Number(dr) > 5) {
+          return false;
+        }
+        if (currentDaysRemaining !== null && currentDaysRemaining > 5) {
+          return false;
+        }
       }
       return true;
     });
@@ -1395,7 +1406,18 @@ app.post('/api/cloud/master/accounts/:tenantId/validate', (req, res) => {
     }
 
     const expStr = current.planExpiresAt ? new Date(current.planExpiresAt).toLocaleDateString('pt-BR') : '';
+    const nextDays = computeDaysRemaining(current.planExpiresAt);
     current.notifications = Array.isArray(current.notifications) ? current.notifications : [];
+    if (nextDays !== null && nextDays > 5) {
+      current.notifications = current.notifications.filter(
+        (n: any) =>
+          n &&
+          n.type !== 'warning_30d' &&
+          n.type !== 'warning_5d' &&
+          n.type !== 'expired' &&
+          !String(n.id || '').includes('_30d_')
+      );
+    }
     current.notifications.unshift({
       id: `notif_pix_${current.id}_${now}`,
       tenantId: current.id,
@@ -1407,7 +1429,7 @@ app.post('/api/cloud/master/accounts/:tenantId/validate', (req, res) => {
         ? `${notes}${expStr ? ` Nova validade: ${expStr}.` : ''}`
         : `Seu acesso ao Drift Park foi validado via Pix pelo Administrador Supremo.${expStr ? ` Nova validade: ${expStr}.` : ''}`,
       type: 'payment_confirmed',
-      daysRemaining: computeDaysRemaining(current.planExpiresAt) ?? undefined,
+      daysRemaining: nextDays ?? undefined,
       expiresAt: current.planExpiresAt,
       read: false,
       createdAt: now,
